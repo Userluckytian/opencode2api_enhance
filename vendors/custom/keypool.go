@@ -452,6 +452,36 @@ func keyTailOf(k string) string {
 	return "****" + k[len(k)-4:]
 }
 
+// noteKeyErr 记录该 key 最近一次上游错误原文（面板与「全池不可用」错误里展示）。
+// 与 cool/authFail 写入的固定文案不同，这里保留上游真实响应，避免排查时只剩
+// 「401/403 冷却」这种结论、看不到真实原因。
+func (p *keyPool) noteKeyErr(idx int, msg string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if idx < 0 || idx >= len(p.keys) {
+		return
+	}
+	p.keys[idx].lastErr = msg
+}
+
+// recentKeyErrors 取前 n 条非空的 key 错误（形如 "****abcd: HTTP 403: ..."）。
+// 用于「所有 key 均不可用」时把真实原因带出去。
+func (p *keyPool) recentKeyErrors(n int) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, 0, n)
+	for _, k := range p.keys {
+		if k.lastErr == "" {
+			continue
+		}
+		out = append(out, keyTailOf(k.value)+": "+k.lastErr)
+		if len(out) >= n {
+			break
+		}
+	}
+	return strings.Join(out, "；")
+}
+
 // countAuthCooling 当前 401/403 冷却中的 key 数（手动恢复按钮是否需要高亮等 UI 用）。
 func (p *keyPool) countAuthCooling() int {
 	p.mu.Lock()

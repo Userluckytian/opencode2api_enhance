@@ -540,6 +540,37 @@ func (v *Vendor) Health() contract.VendorHealth {
 	return h
 }
 
+// recordUpstreamErr 记录一次非 2xx 的真实上游响应：写进 key 的运行态（面板可见）
+// 并打一条 WARN 日志（供应商服务日志里可见）。
+//
+// 动机（2026-11-26 用户反馈）：此前 401/403 只把 key 标记成「冷却」，上游返回的
+// 真实响应体（往往写着「模型不存在 / key 被禁 / 余额不足」）被直接丢掉，
+// 导致现象是「探测能过、对话只报 所有 key 均不可用」，排查无从下手。
+func (v *Vendor) recordUpstreamErr(model string, idx, status int, body []byte) {
+	detail := strings.TrimSpace(string(body))
+	if len(detail) > 300 {
+		detail = detail[:300] + "…"
+	}
+	msg := fmt.Sprintf("HTTP %d", status)
+	if detail != "" {
+		msg += ": " + detail
+	}
+	v.pool.noteKeyErr(idx, msg)
+	slog.Warn("custom upstream rejected",
+		"vendor", v.cfg.ID, "model", model, "key_idx", idx, "status", status, "body", detail)
+}
+
+// poolExhaustedError 全池不可用时的错误：带池状态 + 最近的真实上游错误。
+func (v *Vendor) poolExhaustedError() error {
+	st := v.pool.status()
+	msg := fmt.Sprintf("custom %s: 所有 key 均不可用（可用 %d/%d，限流冷却 %d，401/403 冷却 %d，熔断 %d，禁用 %d）",
+		v.cfg.ID, st.Available, st.Total, st.Cooling, st.AuthCooling, st.CircuitOpen, st.Disabled)
+	if detail := v.pool.recentKeyErrors(2); detail != "" {
+		msg += "；最近错误：" + detail
+	}
+	return fmt.Errorf("%s", msg)
+}
+
 func (v *Vendor) markErr(err string) {
 	v.mu.Lock()
 	v.lastErr = err
@@ -659,12 +690,15 @@ func (v *Vendor) withKeys(model string, stickyIdx int, call func(key string) (*c
 		switch {
 		case reply.Status == http.StatusUnauthorized:
 			v.pool.authFail(idx) // 401 = key 失效，立即按 403 冷却策略处理
+			v.recordUpstreamErr(model, idx, reply.Status, reply.Body)
 		case reply.Status == http.StatusForbidden:
 			// 403 多为「该模型无权限 / 地区限制 / 风控」，不是 key 坏：三振才失效。
 			v.pool.softAuthFail(idx)
+			v.recordUpstreamErr(model, idx, reply.Status, reply.Body)
 		case reply.Status == http.StatusTooManyRequests:
 			// 429 只冷却，不计入连续失败（避免冷却 + 熔断双重惩罚）。
 			v.pool.cool(idx, parseRetryAfter(reply.Headers.Get("Retry-After")))
+			v.recordUpstreamErr(model, idx, reply.Status, reply.Body)
 		case reply.Status == http.StatusNotFound && v.hasModel(model):
 			// 该 key 不提供这个模型（目录里有，说明是子集差异/权限差异）：
 			// 记负缓存后换 key，下次同一模型直接跳过它。与 key 健康无关，不计失败。
@@ -672,14 +706,15 @@ func (v *Vendor) withKeys(model string, stickyIdx int, call func(key string) (*c
 		case reply.Status >= 500 || reply.Status == http.StatusRequestTimeout:
 			// 上游侧失败：计入熔断，但继续换 key 重试。
 			v.pool.recordFail(idx, time.Since(start))
+			v.recordUpstreamErr(model, idx, reply.Status, reply.Body)
 		default:
 			return reply, idx, nil // 请求级错误：换 key 也一样
 		}
 	}
 	if !attempted {
-		// 一个 key 都没试（全池冷却/禁用/熔断中）→ 给明确错误，让 core 层
-		// 透传真实原因，而不是裸 502 无任何信息。
-		return nil, -1, fmt.Errorf("custom %s: 所有 key 均不可用（401/403 冷却或禁用中）", v.cfg.ID)
+		// 一个 key 都没试（全池冷却/禁用/熔断中）→ 给出池状态 + 最近的真实上游错误，
+		// 否则排查时只看得到「401/403 冷却」结论、看不到到底是什么被拒了。
+		return nil, -1, v.poolExhaustedError()
 	}
 	return lastReply, lastIdx, lastErr
 }
@@ -740,6 +775,8 @@ func (v *Vendor) withKeysStream(model string, stickyIdx int, call func(key strin
 		}
 		slog.Info("custom-key: acquire stream non-2xx, switching", "vendor", v.cfg.ID, "model", model,
 			"key_idx", idx, "status", stream.Status, "sticky_idx", stickyIdx)
+		// 流式响应体在 ReadCloser 里，这里只记状态码（非流式会记完整 body）。
+		v.pool.noteKeyErr(idx, fmt.Sprintf("HTTP %d（流式）", stream.Status))
 		switch {
 		case stream.Status == http.StatusUnauthorized:
 			v.pool.authFail(idx)
@@ -757,7 +794,7 @@ func (v *Vendor) withKeysStream(model string, stickyIdx int, call func(key strin
 		}
 	}
 	if !attempted {
-		return nil, -1, fmt.Errorf("custom %s: 所有 key 均不可用（401/403 冷却或禁用中）", v.cfg.ID)
+		return nil, -1, v.poolExhaustedError()
 	}
 	return lastStream, lastIdx, lastErr
 }
