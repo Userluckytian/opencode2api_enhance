@@ -540,6 +540,12 @@ func (v *Vendor) Health() contract.VendorHealth {
 	return h
 }
 
+// isColdCache429 判断 429 是否是「冷启动」而非额度耗尽：
+// 部分中转站用 429 + code=cache_only_cold 表示模型未热身，重试即可。
+func isColdCache429(body []byte) bool {
+	return bytes.Contains(body, []byte("cache_only_cold"))
+}
+
 // recordUpstreamErr 记录一次非 2xx 的真实上游响应：写进 key 的运行态（面板可见）
 // 并打一条 WARN 日志（供应商服务日志里可见）。
 //
@@ -655,6 +661,7 @@ func (v *Vendor) withKeys(model string, stickyIdx int, call func(key string) (*c
 	attempted := false
 	negSkipped := 0
 	clearedNeg := false
+	coldRetried := false // 冷启动 429 只重试一次，避免死循环
 	for {
 		key, idx, ok := v.pool.tryAcquireSticky(tried, stickyIdx)
 		if !ok {
@@ -696,6 +703,16 @@ func (v *Vendor) withKeys(model string, stickyIdx int, call func(key string) (*c
 			v.pool.softAuthFail(idx)
 			v.recordUpstreamErr(model, idx, reply.Status, reply.Body)
 		case reply.Status == http.StatusTooManyRequests:
+			// 冷启动伪装成 429（tokenrouter 等中转站：code=cache_only_cold）。
+			// 这类不是额度耗尽，重试一次通常就好；若按普通 429 冷却 key，
+			// 唯一 key 的源会直接空池 1~2 分钟（2026-11-26 实测）。
+			if isColdCache429(reply.Body) && !coldRetried {
+				coldRetried = true
+				delete(tried, idx) // 允许重新选中同一个 key
+				slog.Info("custom cold-cache 429, retrying", "vendor", v.cfg.ID, "model", model, "key_idx", idx)
+				time.Sleep(800 * time.Millisecond)
+				continue
+			}
 			// 429 只冷却，不计入连续失败（避免冷却 + 熔断双重惩罚）。
 			v.pool.cool(idx, parseRetryAfter(reply.Headers.Get("Retry-After")))
 			v.recordUpstreamErr(model, idx, reply.Status, reply.Body)
