@@ -14,6 +14,23 @@ import (
 	"github.com/6Kmfi6HP/opencode2api/core/contract"
 )
 
+// upstreamErrJSON 非 2xx 的统一错误响应体：优先透传上游原文；没有原文时
+// 至少带上内部错误信息（如 custom 源的「所有 key 均不可用 + 最近错误」），
+// 而不是一句无信息量的 "upstream error"（2026-11-26 用户反馈：报错被隐藏）。
+func upstreamErrJSON(errBody []byte, err error) []byte {
+	if len(errBody) > 0 {
+		return errBody
+	}
+	msg := "upstream error"
+	if err != nil {
+		if e := strings.TrimSpace(err.Error()); e != "" {
+			msg = e
+		}
+	}
+	b, _ := json.Marshal(map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error"}})
+	return b
+}
+
 func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -142,11 +159,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 			copyUpstreamErrorHeaders(w, hdr)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(httpStatusOr(status))
-			if len(errBody) > 0 {
-				w.Write(errBody)
-				return
-			}
-			json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": "upstream error", "type": "upstream_error"}})
+			w.Write(upstreamErrJSON(errBody, err))
 			return
 		}
 		callRec.Events = append(callRec.Events, CallEvent{Type: "connect_ok", Node: proxyAddr, Detail: "connected", At: time.Now()})
@@ -203,11 +216,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		copyUpstreamErrorHeaders(w, hdr)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(httpStatusOr(status))
-		if len(respBody) > 0 {
-			w.Write(respBody)
-		} else {
-			json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": "upstream error", "type": "upstream_error"}})
-		}
+		w.Write(upstreamErrJSON(respBody, err))
 		return
 	}
 	outBody := respBody
