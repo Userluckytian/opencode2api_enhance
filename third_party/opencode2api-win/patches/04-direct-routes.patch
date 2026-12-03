@@ -1,0 +1,148 @@
+diff --git a/internal/config/config.go b/internal/config/config.go
+index 59719db..d8bcf05 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -152,7 +152,7 @@ func (w *WarpConfig) Normalize() error {
+ 		cleaned := make([]string, 0, len(w.RegistrationProxies))
+ 		for _, raw := range w.RegistrationProxies {
+ 			entry := strings.TrimSpace(raw)
+-			if entry == "" || entry == "direct" {
++			if entry == "" || DirectNetwork(entry) != "" {
+ 				continue
+ 			}
+ 			if err := ValidateProxyEntry(entry); err != nil {
+diff --git a/internal/config/proxy.go b/internal/config/proxy.go
+index 0dddcef..268016a 100644
+--- a/internal/config/proxy.go
++++ b/internal/config/proxy.go
+@@ -14,7 +14,7 @@ import (
+ // dial URL alongside whether the entry is a rotating proxy pool (such as Resin).
+ func ParseProxyEntry(raw string) (clean string, pool bool) {
+ 	trimmed := strings.TrimSpace(raw)
+-	if trimmed == "" || trimmed == "direct" {
++	if trimmed == "" || DirectNetwork(trimmed) != "" {
+ 		return trimmed, false
+ 	}
+ 	lower := strings.ToLower(trimmed)
+@@ -35,8 +35,24 @@ func ParseProxyEntry(raw string) (clean string, pool bool) {
+ 	return trimmed, pool
+ }
+ 
++// DirectNetwork maps a direct-route entry to the network its dialer must use.
++// "direct" keeps the dual-stack Happy Eyeballs behaviour; "direct4" and
++// "direct6" pin the fallback to one address family.
++func DirectNetwork(raw string) string {
++	switch strings.TrimSpace(raw) {
++	case "direct":
++		return "tcp"
++	case "direct4":
++		return "tcp4"
++	case "direct6":
++		return "tcp6"
++	default:
++		return ""
++	}
++}
++
+ func ValidateProxyEntry(raw string) error {
+-	if raw == "direct" {
++	if DirectNetwork(raw) != "" {
+ 		return nil
+ 	}
+ 	clean, _ := ParseProxyEntry(raw)
+diff --git a/internal/config/secrets.go b/internal/config/secrets.go
+index f961d88..929617c 100644
+--- a/internal/config/secrets.go
++++ b/internal/config/secrets.go
+@@ -89,7 +89,7 @@ func (r *Redactor) Replace(cfg Config) {
+ 		}
+ 	}
+ 	for _, value := range cfg.RuntimeProxies() {
+-		if value != "direct" {
++		if DirectNetwork(value) == "" {
+ 			clean, _ := ParseProxyEntry(value)
+ 			values = append(values, value, clean)
+ 			if parsed, err := url.Parse(clean); err == nil && parsed.User != nil {
+diff --git a/internal/gateway/first_event.go b/internal/gateway/first_event.go
+index ea1b57a..101a51f 100644
+--- a/internal/gateway/first_event.go
++++ b/internal/gateway/first_event.go
+@@ -152,7 +152,7 @@ func (e *proxyUnavailableError) Unwrap() []error { return []error{errProxyUnavai
+ // rather than the upstream. Direct transports are left untouched: there a dial
+ // failure is an upstream reachability problem.
+ func asProxyUnavailable(proxy *proxyTransport, err error) error {
+-	if err == nil || proxy == nil || proxy.name == "direct" {
++	if err == nil || proxy == nil || config.DirectNetwork(proxy.name) != "" {
+ 		return err
+ 	}
+ 	var pe *phasedError
+diff --git a/internal/gateway/pool.go b/internal/gateway/pool.go
+index 19cdfaa..d96f3c8 100644
+--- a/internal/gateway/pool.go
++++ b/internal/gateway/pool.go
+@@ -504,13 +504,19 @@ func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeade
+ 				transport.TLSClientConfig = tlsCfg
+ 			}
+ 		}
+-		transport.DialContext = (&net.Dialer{
++		dialer := &net.Dialer{
+ 			Timeout:   time.Duration(cfg.ConnectTimeoutSeconds) * time.Second,
+ 			KeepAlive: 30 * time.Second,
+-		}).DialContext
++		}
++		transport.DialContext = dialer.DialContext
+ 		var proxyURL *url.URL
+-		if clean == "direct" {
++		var directDial func(context.Context, string, string) (net.Conn, error)
++		if network := config.DirectNetwork(clean); network != "" {
+ 			transport.Proxy = nil
++			directDial = func(ctx context.Context, _, address string) (net.Conn, error) {
++				return dialer.DialContext(ctx, network, address)
++			}
++			transport.DialContext = directDial
+ 		} else {
+ 			u, err := url.Parse(clean)
+ 			if err != nil {
+@@ -521,6 +527,7 @@ func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeade
+ 		}
+ 		bun, err := httpx.NewBunTransport(httpx.BunOptions{
+ 			Proxy:                 proxyURL,
++			DialContext:           directDial,
+ 			ConnectTimeout:        time.Duration(cfg.ConnectTimeoutSeconds) * time.Second,
+ 			ResponseHeaderTimeout: responseHeaderTimeout,
+ 			IdleConnTimeout:       transport.IdleConnTimeout,
+diff --git a/internal/gateway/proxy_check.go b/internal/gateway/proxy_check.go
+index 23c746c..22a7a1a 100644
+--- a/internal/gateway/proxy_check.go
++++ b/internal/gateway/proxy_check.go
+@@ -118,7 +118,7 @@ func proxyCheckFailure(ctx context.Context, value string, err error) ProxyCheckR
+ 		return result
+ 	}
+ 	clean, _ := config.ParseProxyEntry(value)
+-	if clean == "direct" {
++	if config.DirectNetwork(clean) != "" {
+ 		return result
+ 	}
+ 	var routeError *net.OpError
+diff --git a/internal/gateway/runtime.go b/internal/gateway/runtime.go
+index 9602519..0f675a4 100644
+--- a/internal/gateway/runtime.go
++++ b/internal/gateway/runtime.go
+@@ -372,7 +372,7 @@ func registrationProxyURLs(cfg config.Config) []*url.URL {
+ 	var out []*url.URL
+ 	for _, raw := range cfg.Warp.RegistrationProxies {
+ 		clean, _ := config.ParseProxyEntry(raw)
+-		if clean == "" || clean == "direct" {
++		if clean == "" || config.DirectNetwork(clean) != "" {
+ 			continue
+ 		}
+ 		parsed, err := url.Parse(clean)
+@@ -396,7 +396,7 @@ func registrationProxyURLs(cfg config.Config) []*url.URL {
+ func registryProxyURL(cfg config.Config) *url.URL {
+ 	for _, raw := range cfg.RuntimeProxies() {
+ 		clean, _ := config.ParseProxyEntry(raw)
+-		if clean == "" || clean == "direct" {
++		if clean == "" || config.DirectNetwork(clean) != "" {
+ 			continue
+ 		}
+ 		parsed, err := url.Parse(clean)

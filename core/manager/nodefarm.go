@@ -581,7 +581,7 @@ func (m *Manager) syncRegistrationAfterApply(prevPool int) (hot bool, err error)
 		log.Printf("node pool: WARP handshake relay %s", socks)
 	}
 	newList, _ := m.ConfigGet("engine_warp_registration_proxies")
-	poolChanged := prevPool != m.loadConfig().EngineWarpPoolSize
+	poolChanged := prevPool != m.effectiveWarpPoolSize(m.loadConfig())
 	if prevList == newList && prevSocks == socks && !poolChanged {
 		log.Printf("node pool: engine registration unchanged (%d slots); no engine restart", len(info.Ports))
 		return true, nil
@@ -644,9 +644,10 @@ func (m *Manager) ApplyNodePool(selected []string) (hot bool, err error) {
 			return false, err
 		}
 	}
-	prevPool := m.loadConfig().EngineWarpPoolSize
-	// 目标池自适应：target 超过「实际不同注册源」只会制造重复 /64。
-	m.clampPoolToReachable()
+	prevPool := m.effectiveWarpPoolSize(m.loadConfig())
+	// 注意：不再把 clamp 结果写回 engine_warp_pool_size。用户的目标值保留，
+	// 写进引擎的是 effectiveWarpPoolSize()（目标与可用源的较小值），节点变多
+	// 后下一次应用/重启会自动恢复。
 	// UDP 中继体检 + 候选排序：TCP 注册成功不代表握手能出去。
 	if cands := m.relayCandidates(); len(cands) > 0 {
 		manual := splitRelayCandidates(m.loadConfig().EngineWarpSocksUDPManual)
@@ -666,31 +667,6 @@ func (m *Manager) ApplyNodePool(selected []string) (hot bool, err error) {
 		}
 	}
 	return m.syncRegistrationAfterApply(prevPool)
-}
-
-// clampPoolToReachable 让出口池目标不超过实际参与轮换的不同节点数。
-// 8 个源要 32 个出口只会反复注册同一批 /64（duplicate）。只下调、不上调。
-func (m *Manager) clampPoolToReachable() {
-	cfg := m.loadConfig()
-	if cfg.EngineWarpPoolSize <= 0 || !m.nodePoolOn(cfg) {
-		return
-	}
-	nodes := dedupeNodes(m.farmNodes())
-	if len(nodes) == 0 {
-		return
-	}
-	target := len(nodes)
-	if target < 2 {
-		target = 2
-	}
-	if cfg.EngineWarpPoolSize <= target {
-		return
-	}
-	_ = m.ConfigSet("engine_warp_pool_size", strconv.Itoa(target))
-	m.appendNodePoolWarning(fmt.Sprintf(
-		"出口池 %d → %d（实际只有 %d 个不同注册源，多余的只会是重复 /64）",
-		cfg.EngineWarpPoolSize, target, len(nodes)))
-	log.Printf("node pool: pool size clamped %d -> %d (%d distinct sources)", cfg.EngineWarpPoolSize, target, len(nodes))
 }
 
 // appendNodePoolWarning 在现有告警后追加一条（不覆盖可达性预检的结果）。
@@ -918,6 +894,8 @@ func (m *Manager) NodePoolStatusOf() NodePoolStatus {
 		HealthCheckedAt: info.HealthCheckedAt,
 		HealthDead:      info.HealthDead,
 		SocksUDP:        cfg.EngineWarpSocksUDP,
+		PoolDesired:     cfg.EngineWarpPoolSize,
+		PoolEffective:   m.effectiveWarpPoolSize(cfg),
 		LastError:       info.LastError,
 		UpdatedAt:       cache.FetchedAt,
 	}
@@ -947,6 +925,12 @@ func (m *Manager) NodePoolStatusOf() NodePoolStatus {
 		warns = append(warns, fmt.Sprintf(
 			"注册槽位固定 %d 个，实际只用到 %d 个不同节点（重复填充），其余 %d 个节点备用",
 			len(info.Ports), len(unique), len(sel)-len(unique)))
+	}
+	// 出口池被可用源数量压住时明确说清楚：目标值仍保留，节点变多后自动恢复。
+	if st.Enabled && st.PoolDesired > 0 && st.PoolEffective > 0 && st.PoolEffective < st.PoolDesired {
+		warns = append(warns, fmt.Sprintf(
+			"出口池目标 %d，当前可用注册源只支持 %d；增加可用节点后下次应用/重启会自动恢复目标值",
+			st.PoolDesired, st.PoolEffective))
 	}
 	// 端口漂移：农场崩溃重启后若端口被别的进程占走，会换一组端口，而引擎
 	// 只在启动时读注册表 —— 不提示的话注册会静默走死端口。

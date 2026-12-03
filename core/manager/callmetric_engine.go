@@ -115,7 +115,8 @@ func (m *Manager) ConsumeEngineMetrics() (int, error) {
 	//   1) 文件变小（明显截断）；
 	//   2) 头部指纹与上次记录不同（轮转后重写，即使长度相近）；
 	//   3) 记录的偏移已越过文件尾（异常）。
-	if size < off.Size || start > size || (off.Head != "" && off.Head != headNow) {
+	rewound := size < off.Size || start > size || (off.Head != "" && off.Head != headNow)
+	if rewound {
 		start = 0
 	}
 	if start == size {
@@ -134,6 +135,7 @@ func (m *Manager) ConsumeEngineMetrics() (int, error) {
 	}
 	rotations := map[string]rotationInfo{}
 	writes := make([]CallMetric, 0, 64)
+	stabilityLines := make([]engineLogLine, 0, 128)
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -151,9 +153,14 @@ func (m *Manager) ConsumeEngineMetrics() (int, error) {
 			continue
 		}
 		switch rawLine.Event {
+		case "request_routed", "free_tier_429_body", "warp_proxy_fallback", "stream_failed", "request_failed":
+			stabilityLines = append(stabilityLines, rawLine)
+		}
+		switch rawLine.Event {
 		case "request_routed":
 			writes = append(writes, engineLogLineToMetric(rawLine))
 		case "session_identity_rotated":
+			stabilityLines = append(stabilityLines, rawLine)
 			if rawLine.RequestID == "" {
 				continue
 			}
@@ -166,6 +173,9 @@ func (m *Manager) ConsumeEngineMetrics() (int, error) {
 		}
 	}
 	scanErr := sc.Err()
+
+	// 同一遍扫描里累加稳定性计数（429 / fallback / 流失败）。
+	m.consumeEngineStability(stabilityLines, rewound)
 
 	// 回填轮换信息
 	for i := range writes {

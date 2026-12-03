@@ -74,7 +74,33 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
              额度冷却处理，一个临时封禁就把 /64 废一天；改为 1~5 分钟冷却。
              连续重复注册的最长退避拉到 5 分钟，避免持续撞注册限流。
 
-   适用    : 三个补丁按名称顺序应用后再编译；CI 会把补丁提交进 engine-src，
+   文件 4  : patches/04-direct-routes.patch
+   改动    : internal/config/proxy.go（DirectNetwork：direct/direct4/direct6）
+             internal/gateway/pool.go（单栈直连的 DialContext，Bun 同步）
+             internal/gateway/{first_event,proxy_check,runtime}.go（direct 判断）
+   规模    : 7 文件，+34 行
+   作用    : WARP 池空回退配置代理时，可显式指定 direct4 / direct6：
+             本机 IPv6 路由被 TUN 或运营商破坏时，避免双栈 direct 先撞 IPv6
+             再回退造成的额外延迟/失败。
+
+   文件 5  : patches/05-anonymous-concurrency.patch
+   改动    : internal/config/config.go（performance.max_anonymous_concurrency）
+             internal/gateway/gateway.go（anonSem 信号量）
+             internal/gateway/upstream.go（匿名 lane 取/放槽位）
+   规模    : 4 文件，+84 行（含 1 个并发测试）
+   作用    : 限制同时在跑的匿名上游尝试数（0 = 不限）。限流是排队而非拒绝：
+             2–3 个子代理并发时不会在同一瞬间把多个新 /64 一起烧掉，
+             而是按请求自身的 deadline 等待槽位。
+
+   文件 6  : patches/06-fallback-last.patch
+   改动    : internal/gateway/pool.go（anonymousNode.fallback + cursor 优先级）
+   规模    : 2 文件，+108 行（含 2 个游标测试）
+   作用    : 管理器在代理链尾追加的 direct / direct4 / direct6 只作为**最后**
+             手段：只要还有未尝试的非直连代理，游标就不会先选直连出口。
+             否则追加的 direct 可能按 affinity 哈希被首先选中，反而烧掉
+             本机 IP 的额度。
+
+   适用    : 六个补丁按名称顺序应用后再编译；CI 会把补丁提交进 engine-src，
              因此 git archive 导出的源码与二进制一致（GPL-3.0 要求）。
 
 4) 构建命令（CI 与本仓库脚本 scripts/fetch-free-tier-engine.ps1 一致）

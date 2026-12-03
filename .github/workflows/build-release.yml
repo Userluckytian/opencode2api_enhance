@@ -124,6 +124,9 @@ jobs:
           #   1) registration-proxies：warp.registration_proxies 注册轮换
           #   2) registrar-stats：healthz 暴露每个注册代理的成功/失败计数
           #   3) penalty-tuning：403 network anomaly 走短冷却 + 注册退避上限 5 分钟
+          #   4) direct-routes：direct4 / direct6 单栈直连（fallback 地址族可控）
+          #   5) anonymous-concurrency：匿名 lane 并发上限（信号量，排队不拒绝）
+          #   6) fallback-last：direct/direct4/direct6 只作为最后手段
           # 必须在仓库根用 --directory 打补丁：在 git 工作树内 cd 进 engine-src 再
           # git apply，git 会把补丁路径解释为「仓库根相对」，目标落在当前目录之外时
           # 静默跳过并返回 0（Skipped patch ...），最终编出未打补丁的二进制。
@@ -157,6 +160,18 @@ jobs:
             echo "::error::penalty-tuning patch missing the registration backoff budget"
             exit 1
           }
+          grep -q "func DirectNetwork" engine-src/internal/config/proxy.go || {
+            echo "::error::direct-routes patch missing DirectNetwork"
+            exit 1
+          }
+          grep -q "MaxAnonymousConcurrency" engine-src/internal/config/config.go || {
+            echo "::error::anonymous-concurrency patch missing MaxAnonymousConcurrency"
+            exit 1
+          }
+          grep -q "primaryCandidate" engine-src/internal/gateway/pool.go || {
+            echo "::error::fallback-last patch missing primaryCandidate"
+            exit 1
+          }
           echo "toolchain: $(go version)"
           ( cd engine-src && CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
               go build -trimpath -ldflags "-s -w" -o ../bin/${{ matrix.engine_bin }} ./cmd/opencode2api )
@@ -175,6 +190,14 @@ jobs:
             echo "::error::engine binary lacks registrar stats; registrar-stats patch did not apply"
             exit 1
           fi
+          for marker in max_anonymous_concurrency DirectNetwork primaryCandidate; do
+            hits="$(grep -a -c "$marker" "bin/${{ matrix.engine_bin }}" || true)"
+            echo "$marker hits in binary: ${hits:-0}"
+            if [ "${hits:-0}" -lt 1 ]; then
+              echo "::error::engine binary lacks $marker; stability patch did not apply"
+              exit 1
+            fi
+          done
           # Windows 下 chmod 无意义，失败忽略；非 Windows 必须有执行位（spawn 会 Permission denied）
           chmod +x "bin/${{ matrix.engine_bin }}" || true
           ls -lh bin/

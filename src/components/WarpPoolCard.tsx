@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Loader2, Waves } from 'lucide-react'
-import { api, type ConfigView, type FreeTierEngineStatus, type WarpSample } from '../lib/api'
+import { api, type ConfigView, type EngineStability, type FreeTierEngineStatus, type WarpSample } from '../lib/api'
 
 // 免费层出口池（WARP）：自 2026-11-24 从设置页整体迁到 OpenCode 页。
 // 只写 engine_warp_* 配置，生效需要重启引擎（重启按钮在工具栏）。
@@ -12,12 +12,15 @@ export default function WarpPoolCard({
   toast,
   status,
   engineRestarting,
+  stability,
 }: {
   toast: (msg: string, ok?: boolean) => void
   status?: FreeTierEngineStatus | null
   engineRestarting?: boolean
+  stability?: EngineStability | null
 }) {
   const [pool, setPool] = useState('4')
+  const [anonLimit, setAnonLimit] = useState('2')
   const [srcV6, setSrcV6] = useState('')
   const [relay, setRelay] = useState('')
   const [savedRelay, setSavedRelay] = useState('')
@@ -33,6 +36,7 @@ export default function WarpPoolCard({
         const cfg: ConfigView = await api.configGet()
         if (!alive) return
         setPool(String(cfg.engine_warp_pool_size || 4))
+        setAnonLimit(String(cfg.engine_anonymous_concurrency ?? 2))
         setSrcV6(cfg.engine_warp_source_ipv6 ?? '')
         setRelay(cfg.engine_warp_socks_udp_manual ?? '')
         setSavedRelay(cfg.engine_warp_socks_udp_manual ?? '')
@@ -51,12 +55,15 @@ export default function WarpPoolCard({
     try {
       const size = Math.max(1, Math.min(32, parseInt(pool, 10) || 4))
       await api.configSet('engine_warp_pool_size', String(size))
+      const concurrency = Math.max(0, Math.min(64, parseInt(anonLimit, 10) || 0))
+      await api.configSet('engine_anonymous_concurrency', String(concurrency))
       await api.configSet('engine_warp_source_ipv6', srcV6.trim())
       await api.configSet('engine_warp_socks_udp_manual', relay.trim())
       setPool(String(size))
+      setAnonLimit(String(concurrency))
       setSavedRelay(relay.trim())
       setDirty(false)
-      toast(`已保存：出口池 ${size}${relay.trim() ? `，UDP 中继 ${relay.trim()}` : ''}；点顶部「重启」生效`)
+      toast(`已保存：出口池 ${size}，匿名并发 ${concurrency || '不限'}${relay.trim() ? `，UDP 中继 ${relay.trim()}` : ''}；点顶部「重启」生效`)
     } catch (e) {
       toast('保存失败：' + (e as Error).message, false)
     } finally {
@@ -80,9 +87,12 @@ export default function WarpPoolCard({
   const ready = status?.warp_active ?? 0
   const preload = status?.warp_preload ?? 0
   const cooling = status?.warp_cooling ?? 0
-  const pendingApply = target > 0 && String(target) !== pool
+  const effective = status?.warp_pool_effective ?? target
+  const clamped = effective > 0 && Number(pool) > effective
+  const pendingApply = target > 0 && !clamped && String(target) !== pool
   const progress = target > 0 ? Math.min(100, Math.round((ready / target) * 100)) : 0
   const history: WarpSample[] = status?.warp_history ?? []
+  const pct = (n: number) => `${Math.round(n * 100)}%`
 
   return (
     <section className="bg-white rounded-2xl border border-zinc-200 shadow-sm p-5">
@@ -161,7 +171,7 @@ export default function WarpPoolCard({
         ) : null}
       </div>
 
-      <div className="mt-3 grid grid-cols-2 gap-3">
+      <div className="mt-3 grid grid-cols-3 gap-3">
         <label className="space-y-1 block">
           <span className="text-[12px] text-zinc-600">出口池大小（1~32）</span>
           <input
@@ -171,6 +181,20 @@ export default function WarpPoolCard({
             value={pool}
             onChange={(e) => {
               setPool(e.target.value)
+              setDirty(true)
+            }}
+            className="w-full px-3 py-2 rounded-lg border border-zinc-200 text-[13px]"
+          />
+        </label>
+        <label className="space-y-1 block">
+          <span className="text-[12px] text-zinc-600">匿名并发上限（0 = 不限）</span>
+          <input
+            type="number"
+            min={0}
+            max={64}
+            value={anonLimit}
+            onChange={(e) => {
+              setAnonLimit(e.target.value)
               setDirty(true)
             }}
             className="w-full px-3 py-2 rounded-lg border border-zinc-200 text-[13px]"
@@ -214,6 +238,35 @@ export default function WarpPoolCard({
             : ''}
         </div>
       </div>
+      {clamped ? (
+        <div className="mt-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-800">
+          目标 {pool} 受当前可用注册源限制，重启后按 {effective} 生效；增加可用节点后下次应用/重启会自动恢复目标值（不再把目标永久改小）。
+        </div>
+      ) : null}
+
+      {stability ? (
+        <div className="mt-3 rounded-lg border border-zinc-200 px-3 py-2">
+          <div className="flex items-center gap-2 text-[12px] text-zinc-600">
+            <span className="font-medium text-zinc-700">今日稳定性</span>
+            <span className="text-[11px] text-zinc-400">自上次引擎日志重置</span>
+            <span className="ml-auto text-[11px] text-zinc-500">请求 {stability.requests}</span>
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px]">
+            <span className={stability.quota_429 > 0 ? 'text-amber-700' : 'text-zinc-600'}>
+              429 <b>{stability.quota_429}</b> <span className="text-[11px]">({pct(stability.quota_rate)})</span>
+            </span>
+            <span className={stability.fallbacks > 0 ? 'text-orange-700' : 'text-zinc-600'}>
+              降级 <b>{stability.fallbacks}</b> <span className="text-[11px]">({pct(stability.fallback_rate)}，池空 {stability.warp_unavailable})</span>
+            </span>
+            <span className={stability.stream_failed > 0 ? 'text-red-600' : 'text-zinc-600'}>
+              流失败 <b>{stability.stream_failed}</b> <span className="text-[11px]">({pct(stability.stream_fail_rate)})</span>
+            </span>
+            <span className="text-zinc-500">轮换 <b>{stability.rotations}</b></span>
+            <span className="text-zinc-500">请求失败 <b>{stability.request_failed}</b></span>
+          </div>
+        </div>
+      ) : null}
+
       <div className="mt-3 flex items-center gap-2">
         <button
           onClick={() => void save()}

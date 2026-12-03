@@ -1,0 +1,159 @@
+diff --git a/internal/gateway/anonymous_fallback_test.go b/internal/gateway/anonymous_fallback_test.go
+new file mode 100644
+index 0000000..444118d
+--- /dev/null
++++ b/internal/gateway/anonymous_fallback_test.go
+@@ -0,0 +1,63 @@
++package gateway
++
++import "testing"
++
++func TestAnonymousCursorPrefersPrimaryBeforeDirect(t *testing.T) {
++	primary := &proxyTransport{name: "http://127.0.0.1:7890"}
++	primary.healthy.Store(true)
++	direct := &proxyTransport{name: "direct"}
++	direct.healthy.Store(true)
++	pool := &anonymousNodes{nodes: []*anonymousNode{
++		{proxy: primary},
++		{proxy: direct, fallback: true},
++	}}
++	// Start at the fallback node: the cursor must still walk the primary
++	// proxy first, otherwise an appended direct route becomes the default
++	// egress instead of a last resort.
++	cursor := anonymousCursor{pool: pool, start: 1}
++	first := cursor.Next()
++	if first == nil || first.fallback {
++		t.Fatalf("first = %+v, want primary", first)
++	}
++	second := cursor.Next()
++	if second == nil || !second.fallback {
++		t.Fatalf("second = %+v, want fallback direct", second)
++	}
++	if third := cursor.Next(); third != nil {
++		t.Fatalf("third = %+v, want nil", third)
++	}
++}
++
++func TestAnonymousCursorUsesDirectWhenPrimaryBlocked(t *testing.T) {
++	primary := &proxyTransport{name: "http://127.0.0.1:7890"}
++	primary.healthy.Store(true)
++	primary.blockedUntil.Store(1 << 62)
++	direct := &proxyTransport{name: "direct"}
++	direct.healthy.Store(true)
++	pool := &anonymousNodes{nodes: []*anonymousNode{
++		{proxy: primary},
++		{proxy: direct, fallback: true},
++	}}
++	cursor := anonymousCursor{pool: pool, start: 0}
++	first := cursor.Next()
++	if first == nil || !first.fallback {
++		t.Fatalf("first = %+v, want fallback direct when primary is blocked", first)
++	}
++}
++
++func TestAnonymousCursorUsesDirectWhenPrimaryCooling(t *testing.T) {
++	primary := &proxyTransport{name: "http://127.0.0.1:7890"}
++	primary.healthy.Store(true)
++	direct := &proxyTransport{name: "direct"}
++	direct.healthy.Store(true)
++	pool := &anonymousNodes{nodes: []*anonymousNode{
++		{proxy: primary},
++		{proxy: direct, fallback: true},
++	}}
++	pool.nodes[0].cooldownUntil.Store(1 << 62)
++	cursor := anonymousCursor{pool: pool, start: 0}
++	first := cursor.Next()
++	if first == nil || !first.fallback {
++		t.Fatalf("first = %+v, want fallback direct when primary is cooling", first)
++	}
++}
+diff --git a/internal/gateway/pool.go b/internal/gateway/pool.go
+index d96f3c8..489688a 100644
+--- a/internal/gateway/pool.go
++++ b/internal/gateway/pool.go
+@@ -94,6 +94,11 @@ type anonymousNode struct {
+ 	proxy         *proxyTransport
+ 	failures      atomic.Uint32
+ 	cooldownUntil atomic.Int64
++	// fallback marks a direct route (direct/direct4/direct6) that should only
++	// be used after every non-direct proxy has been tried. Without this, a
++	// direct entry appended as a last resort can be picked first by the
++	// affinity/round-robin cursor and burn the host's own egress quota.
++	fallback bool
+ }
+ 
+ // anonymousCursor walks the anonymous nodes for one request from start;
+@@ -114,12 +119,23 @@ func anonymousPool(enabled bool, transports *proxyTransports, cooldown time.Dura
+ 	if !enabled || transports == nil {
+ 		return pool
+ 	}
++	hasPrimary := false
++	for _, proxy := range transports.items {
++		if config.DirectNetwork(proxy.name) == "" {
++			hasPrimary = true
++			break
++		}
++	}
+ 	pool.nodes = make([]*anonymousNode, 0, len(transports.items))
+ 	for _, proxy := range transports.items {
+ 		if proxy.pool {
+ 			pool.hasPool = true
+ 		}
+-		pool.nodes = append(pool.nodes, &anonymousNode{proxy: proxy})
++		node := &anonymousNode{proxy: proxy}
++		if hasPrimary && config.DirectNetwork(proxy.name) != "" {
++			node.fallback = true
++		}
++		pool.nodes = append(pool.nodes, node)
+ 	}
+ 	return pool
+ }
+@@ -314,6 +330,28 @@ func (p *anonymousNodes) trip() (time.Duration, bool) {
+ // the nodes this cursor has not returned yet, healthy ones first and, among
+ // those, the one whose cooldown expires earliest, and returns nil only once
+ // every node has been returned.
++// primaryCandidate reports whether a healthy, unblocked, non-cooling
++// non-fallback proxy is still untried. Direct routes only serve as a last
++// resort while one exists.
++func (c *anonymousCursor) primaryCandidate(now int64) bool {
++	if c.pool == nil {
++		return false
++	}
++	for i, node := range c.pool.nodes {
++		if c.used[i] || node.fallback {
++			continue
++		}
++		if node.proxy != nil && (node.proxy.blockedUntil.Load() > now || !node.proxy.healthy.Load()) {
++			continue
++		}
++		if node.cooldownUntil.Load() > now {
++			continue
++		}
++		return true
++	}
++	return false
++}
++
+ func (c *anonymousCursor) Next() *anonymousNode {
+ 	if c.pool == nil || len(c.pool.nodes) == 0 {
+ 		return nil
+@@ -345,6 +383,9 @@ func (c *anonymousCursor) Next() *anonymousNode {
+ 			c.used[idx] = true
+ 			continue
+ 		}
++		if node.fallback && c.primaryCandidate(now) {
++			continue
++		}
+ 		if node.proxy.pool || (!c.used[idx] && node.proxy.healthy.Load() && node.cooldownUntil.Load() <= now) {
+ 			c.used[idx] = true
+ 			return node
+@@ -372,6 +413,9 @@ func (c *anonymousCursor) Next() *anonymousNode {
+ 		if isBlocked(node) {
+ 			continue
+ 		}
++		if node.fallback && c.primaryCandidate(now) {
++			continue
++		}
+ 		healthy := node.proxy.healthy.Load()
+ 		until := node.cooldownUntil.Load()
+ 		if choice < 0 || (healthy && !choiceHealthy) || (healthy == choiceHealthy && until < earliest) {

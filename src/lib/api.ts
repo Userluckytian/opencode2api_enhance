@@ -356,6 +356,10 @@ export type ConfigView = {
   engine_anonymous_backoff_threshold?: number
   /** WARP 池空时自动降级为直连（默认 true） */
   engine_warp_auto_fallback?: boolean
+  /** 匿名 lane 并发上限（0 = 不限，缺省 2） */
+  engine_anonymous_concurrency?: number
+  /** 所有代理失败后是否直连兜底（默认 true） */
+  engine_fallback_direct?: boolean
 }
 
 /** 免费通道顺序档位 */
@@ -561,6 +565,23 @@ export type WarpRegistrar = {
   last_at?: string
 }
 
+/** 今日稳定性计数（引擎 stdout 增量扫描）。 */
+export type EngineStability = {
+  date: string
+  requests: number
+  quota_429: number
+  fallbacks: number
+  warp_unavailable: number
+  stream_failed: number
+  request_failed: number
+  rotations: number
+  updated_at?: string
+  /** 以下比率为事件数 / 请求数（0~1） */
+  quota_rate: number
+  fallback_rate: number
+  stream_fail_rate: number
+}
+
 /** 免费层引擎（40080）状态 */
 export type FreeTierEngineStatus = {
   /** stopped | starting | ready | failed */
@@ -579,6 +600,8 @@ export type FreeTierEngineStatus = {
   warp_stack?: string
   /** 目标出口数（引擎 warp.pool_size） */
   warp_size: number
+  /** 管理器按可用注册源计算出的实际池大小（节点池开启时可能与 warp_size 相同） */
+  warp_pool_effective?: number
   /** 正在预注册的出口数 */
   warp_preload: number
   /** 预热/待命出口数 */
@@ -1197,6 +1220,8 @@ export const api = {
   freeTierRetryWarp: () =>
     req<{ status: string; hint: string }>('POST', '/free-tier/retry-warp'),
   freeTierModels: () => req<FreeTierModelsView>('GET', '/free-tier/models'),
+  /** 今日稳定性计数：429 / fallback / 流失败（来自引擎 stdout，增量扫描） */
+  freeTierStability: () => req<EngineStability>('GET', '/free-tier/stability'),
 
   freeTierProbe: (model?: string) =>
     req<ModelProbeResponse>('POST', '/free-tier/probe', { model: model ?? '' }),

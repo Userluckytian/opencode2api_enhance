@@ -62,6 +62,9 @@ type engineLogLine struct {
 	// Proxy 轮换事件（session_identity_rotated）里的出口标识，形如
 	// warp:2a09:bac5:1ef3:3046::/64 或 host:port。其它事件该字段为空。
 	Proxy string `json:"proxy"`
+	// WarpProxyFallback 事件的 WARP 侧状态/错误（用于区分「池空」与「429」）。
+	WarpStatus int    `json:"warp_status"`
+	WarpError  string `json:"warp_error"`
 }
 
 // engineLeg 一跳尝试（一次上游请求）。

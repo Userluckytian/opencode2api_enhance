@@ -69,6 +69,10 @@ type NodePoolStatus struct {
 	HealthCheckedAt string `json:"health_checked_at,omitempty"`
 	HealthDead      int    `json:"health_dead"`
 	MihomoPath      string `json:"mihomo_path"`
+	// PoolDesired 用户配置的出口池目标（engine_warp_pool_size）。
+	PoolDesired int `json:"pool_desired,omitempty"`
+	// PoolEffective 按当前可用注册源计算出的实际池大小（写进引擎的值）。
+	PoolEffective int `json:"pool_effective,omitempty"`
 	// SocksUDP 当前写进引擎的握手中继（空 = 直连）。
 	SocksUDP  string `json:"socks_udp,omitempty"`
 	Warning   string `json:"warning,omitempty"`

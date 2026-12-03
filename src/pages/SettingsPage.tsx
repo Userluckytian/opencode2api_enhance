@@ -34,6 +34,8 @@ export default function SettingsPage({
   const [proxyDraft, setProxyDraft] = useState('')
   const [proxyDirty, setProxyDirty] = useState(false)
   const [savingProxy, setSavingProxy] = useState(false)
+  // 代理全失败后直连兜底（默认开）：Clash 挂掉时至少还能走本机直连
+  const [fallbackDirect, setFallbackDirect] = useState(true)
 
   // 阶段 L E4：日志保留上限 / 界面轮询间隔（消除日志页文案矛盾）
   const [logMaxDraft, setLogMaxDraft] = useState('')
@@ -93,6 +95,7 @@ export default function SettingsPage({
     setSavingProxy(true)
     try {
       await api.configSet('engine_proxies', proxyDraft)
+      await api.configSet('engine_fallback_direct', fallbackDirect ? 'true' : 'false')
       setProxyDirty(false)
       const cfg = await api.configGet()
       setConfig(cfg)
@@ -284,6 +287,21 @@ export default function SettingsPage({
           spellCheck={false}
           className="mt-3 w-full px-3 py-2 rounded-lg border border-zinc-200 text-[13px] font-mono focus:outline-none focus:ring-2 focus:ring-teal-500/30"
         />
+        <label className="mt-2 flex items-center gap-2 text-[12px] text-zinc-700">
+          <input
+            type="checkbox"
+            checked={fallbackDirect}
+            onChange={(e) => {
+              setFallbackDirect(e.target.checked)
+              setProxyDirty(true)
+            }}
+            className="w-3.5 h-3.5"
+          />
+          代理全失败后直连兜底
+          <span className="text-[11px] text-zinc-400">
+            （建议开；本机 IPv6 路由有问题时可把列表写成 direct4）
+          </span>
+        </label>
         <div className="mt-2 flex items-center gap-2">
           <button
             onClick={() => void saveProxy()}

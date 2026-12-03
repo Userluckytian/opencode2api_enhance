@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.0.19（2026-12-03）
+
+### 稳定性
+
+- **匿名并发上限**（引擎补丁 `05-anonymous-concurrency.patch`）：新增 `performance.max_anonymous_concurrency`，用信号量限制同时在跑的匿名上游尝试数；默认 **2**，显式 `0` 关闭。排队等待而不是拒绝，受请求自身 300s deadline 约束。面板「免费层出口池」可直接调整，建议 3–4。旧引擎通过能力探测自动省略该字段，不会启动失败。
+- **出口池不再只降不升**：删除把 clamp 结果写回 `engine_warp_pool_size` 的逻辑；改为 `effectiveWarpPoolSize()` 只算不写。用户目标值保留，节点变多后下一次应用/重启自动恢复。节点池与出口池卡片显示「目标 / 实际」。
+- **fallback 质量**：引擎补丁 `04-direct-routes.patch` 支持 `direct4` / `direct6`（regular + Bun 传输）；管理器新增 `engine_fallback_direct`（默认开启），代理列表全失败时在链尾追加 `direct`；补丁 `06-fallback-last.patch` 保证直连只在所有非直连代理都不可用时才被选中，避免追加的 direct 被 affinity 哈希首先选中。设置页可关闭兜底；旧引擎按能力探测降级 direct4/6→direct，且不会追加 direct。
+- **今日稳定性观测**：管理器从引擎 stdout 增量统计并落盘 `runtime/free-tier/stability.json`：请求、429、fallback、池空 fallback、流失败、请求失败、session/project 轮换及比率；新增 `GET /api/admin/free-tier/stability`，OpenCode 页显示「今日稳定性」区块（引擎日志重置时计数归零）。
+
+### 修复
+
+- **custom 源「所有 key 均不可用」带出真实上游错误**（454df52）：不再只返回一句泛化错误。
+- **gateway 非 2xx 响应不再只回一句 upstream error**（83dbd01）：保留上游状态码/错误体。
+- **custom 冷启动 429（cache_only_cold）重试而非冷却 key**（0ef2235）。
+
 ## v2.0.18（2026-11-26）
 
 ### 修复
