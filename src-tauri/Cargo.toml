@@ -1,6 +1,6 @@
 [package]
 name = "opencode2api"
-version = "2.0.19"
+version = "2.1.0"
 edition = "2024"
 
 [build-dependencies]
