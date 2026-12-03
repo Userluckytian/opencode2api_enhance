@@ -47,16 +47,19 @@ type FreeTierEngineStatus struct {
 	// APIKey 客户端应使用的统一密钥。
 	APIKey string `json:"api_key"`
 	// Version / Models / Warp 来自引擎 /healthz。
-	Version     string `json:"version,omitempty"`
-	ModelTotal  int    `json:"model_total"`
-	ModelShown  int    `json:"model_shown"`
-	WarpStatus  string `json:"warp_status,omitempty"`
-	WarpStack   string `json:"warp_stack,omitempty"`
-	WarpSize    int    `json:"warp_size"`
-	WarpPreload int    `json:"warp_preload"`
-	WarpStandby int    `json:"warp_standby"`
-	WarpActive  int    `json:"warp_active"`
-	WarpCooling int    `json:"warp_cooling"`
+	Version    string `json:"version,omitempty"`
+	ModelTotal int    `json:"model_total"`
+	ModelShown int    `json:"model_shown"`
+	WarpStatus string `json:"warp_status,omitempty"`
+	WarpStack  string `json:"warp_stack,omitempty"`
+	WarpSize   int    `json:"warp_size"`
+	// WarpPoolEffective 管理器按可用注册源计算出的实际池大小（写进引擎的值）。
+	// WarpSize 是引擎自己报告的 size，两者在节点池开启时可能不同。
+	WarpPoolEffective int `json:"warp_pool_effective,omitempty"`
+	WarpPreload       int `json:"warp_preload"`
+	WarpStandby       int `json:"warp_standby"`
+	WarpActive        int `json:"warp_active"`
+	WarpCooling       int `json:"warp_cooling"`
 	// Restarting 管理器正在重启引擎（stop→start→等待健康）。它不是进程状态，
 	// 而是「这次重启还没收尾」的标记：面板据此禁用重启按钮，避免用户连点，
 	// 也让节点池「应用」触发的重启和工具栏按钮共用同一个状态源。
@@ -231,6 +234,8 @@ type enginePerformance struct {
 	FirstEventTimeoutSec  int `json:"first_event_timeout_seconds"`
 	MaxAnonymousExits     int `json:"max_anonymous_exits"`
 	FreeTierBlockSeconds  int `json:"free_tier_block_seconds"`
+	// MaxAnonymousConcurrency 匿名 lane 并发上限（0 = 不限）。
+	MaxAnonymousConcurrency int `json:"max_anonymous_concurrency,omitempty"`
 }
 
 type engineLogging struct {
@@ -273,15 +278,10 @@ func (m *Manager) buildEngineConfigBytes() ([]byte, error) {
 	}
 
 	port := m.managerGatewayPort()
-	// WARP 出口池大小：未显式设置时用默认值。
-	//
-	// 历史：早先按 key 数量自动推导（key 越多出口越多）。v2.0.9 起不再有 key，
-	// 出口池是唯一的「额度再生」旋钮——每个出口对应 Cloudflare 分配的一个
-	// 独立 /64，额度按 /64 记账（docs/FREE-TIER-QUOTA-MODEL.md）。
-	poolSize := cfg.EngineWarpPoolSize
-	if poolSize <= 0 {
-		poolSize = defaultWarpPoolSize
-	}
+	// WARP 出口池大小：用户目标值受当前可用注册源数量约束，但**不回写**
+	// config。旧实现把 clamp 结果写回 engine_warp_pool_size，导致节点变多后
+	// 也无法恢复用户目标（只降不升的棘轮）。
+	poolSize := m.effectiveWarpPoolSize(cfg)
 	retryMax := cfg.EngineRetryMaxAttempts
 	if retryMax <= 0 {
 		retryMax = 3
@@ -290,10 +290,7 @@ func (m *Manager) buildEngineConfigBytes() ([]byte, error) {
 	if refreshSec <= 0 {
 		refreshSec = 300
 	}
-	proxies := cfg.EngineProxies
-	if len(proxies) == 0 {
-		proxies = []string{"direct"}
-	}
+	proxies := m.engineProxies(cfg)
 	// 引擎不支持 registration_proxies 时必须丢掉这个键：正式版引擎用
 	// DisallowUnknownFields 解析，多一个字段就整份配置加载失败
 	// （OpenCode 直接起不来）。详见 enginecaps.go。
@@ -362,16 +359,17 @@ func (m *Manager) buildEngineConfigBytes() ([]byte, error) {
 			AnonymousBackoff: nil,
 		},
 		Performance: enginePerformance{
-			MaxIdleConns:          2048,
-			MaxIdleConnsPerHost:   256,
-			MaxConnsPerHost:       0,
-			IdleConnTimeoutSecond: 120,
-			ConnectTimeoutSeconds: 5,
-			FailureCooldownSecond: 15,
-			AttemptTimeoutSeconds: cfg.EngineAttemptTimeoutSec,
-			FirstEventTimeoutSec:  cfg.EngineFirstEventTimeoutSec,
-			MaxAnonymousExits:     8,
-			FreeTierBlockSeconds:  900,
+			MaxIdleConns:            2048,
+			MaxIdleConnsPerHost:     256,
+			MaxConnsPerHost:         0,
+			IdleConnTimeoutSecond:   120,
+			ConnectTimeoutSeconds:   5,
+			FailureCooldownSecond:   15,
+			AttemptTimeoutSeconds:   cfg.EngineAttemptTimeoutSec,
+			FirstEventTimeoutSec:    cfg.EngineFirstEventTimeoutSec,
+			MaxAnonymousExits:       8,
+			FreeTierBlockSeconds:    900,
+			MaxAnonymousConcurrency: m.effectiveAnonymousConcurrency(cfg),
 		},
 		Logging: engineLogging{Level: "info", RingSize: 2000, DumpRequestBodies: false},
 		// 引擎自带 WebUI 关闭：管理面板统一在 40000。
@@ -594,18 +592,19 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 	cfg := m.loadConfig()
 	port := m.managerGatewayPort()
 	st := FreeTierEngineStatus{
-		State:        state,
-		Address:      fmt.Sprintf("http://127.0.0.1:%d/v1", port),
-		Port:         port,
-		PID:          pid,
-		APIKey:       effectiveGatewayKey(cfg),
-		BinPath:      m.EngineBinPath(),
-		Error:        lastErr,
-		WarpCooling:  warpCooling,
-		WarpSocksUDP: effectiveSocksUDP(cfg, m.nodePoolOn(cfg)),
-		WarpHistory:  m.WarpHistory(),
-		Restarting:   restarting,
-		WarpFallback: m.WarpFallbackStatusOf(),
+		State:             state,
+		Address:           fmt.Sprintf("http://127.0.0.1:%d/v1", port),
+		Port:              port,
+		PID:               pid,
+		APIKey:            effectiveGatewayKey(cfg),
+		BinPath:           m.EngineBinPath(),
+		Error:             lastErr,
+		WarpCooling:       warpCooling,
+		WarpPoolEffective: m.effectiveWarpPoolSize(cfg),
+		WarpSocksUDP:      effectiveSocksUDP(cfg, m.nodePoolOn(cfg)),
+		WarpHistory:       m.WarpHistory(),
+		Restarting:        restarting,
+		WarpFallback:      m.WarpFallbackStatusOf(),
 	}
 	if restarting && !restartAt.IsZero() {
 		st.RestartStartedAt = restartAt.Format(time.RFC3339)

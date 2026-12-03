@@ -12,7 +12,7 @@ import {
   ShieldCheck,
   Zap,
 } from 'lucide-react'
-import { api, type FreeTierEngineStatus, type FreeTierModelsView, type ConfigView } from '../lib/api'
+import { api, type EngineStability, type FreeTierEngineStatus, type FreeTierModelsView, type ConfigView } from '../lib/api'
 import NodePoolCard from '../components/NodePoolCard'
 import WarpPoolCard from '../components/WarpPoolCard'
 
@@ -48,6 +48,7 @@ function stateBadge(state: string, running: boolean): [string, string] {
 
 export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: boolean) => void }) {
   const [status, setStatus] = useState<FreeTierEngineStatus | null>(null)
+  const [stability, setStability] = useState<EngineStability | null>(null)
   const [config, setConfig] = useState<ConfigView | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<'start' | 'stop' | 'restart' | 'config' | null>(null)
@@ -116,6 +117,12 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
       if (!(mv.error && restartingAtRef.current > 0)) setModels(mv)
     } catch {
       /* 引擎未启动时忽略 */
+    }
+    try {
+      const st = await api.freeTierStability()
+      if (aliveRef.current) setStability(st)
+    } catch {
+      /* 引擎未启动 / 无日志时忽略 */
     }
     try {
       const c = await api.configGet()
@@ -473,6 +480,7 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
           toast={toast}
           status={status}
           engineRestarting={engineRestarting}
+          stability={stability}
         />
       </div>
 

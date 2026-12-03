@@ -33,6 +33,9 @@ type PoolStatus = {
   health_dead?: number
   /** 槽位 i 对应的节点指纹（与引擎 warp.registrars 的 index 对齐） */
   slots_nodes?: string[]
+  /** 出口池目标 / 按可用源生效值（目标不会被永久改小） */
+  pool_desired?: number
+  pool_effective?: number
   mihomo_path: string
   socks_udp?: string
   warning?: string
@@ -402,6 +405,9 @@ export default function NodePoolCard({
             </button>
             <span className="ml-auto">
               端口基址 {st.port_base} · 固定槽位 {st.slots || st.ports.length || '—'}
+              {st.pool_desired && st.pool_effective && st.pool_effective < st.pool_desired
+                ? ` · 出口池目标 ${st.pool_desired} / 实际 ${st.pool_effective}`
+                : ''}
               {st.health_checked_at
                 ? ` · 巡检 ${st.health_checked_at}${st.health_dead ? `（不可达 ${st.health_dead}）` : ''}`
                 : ''}

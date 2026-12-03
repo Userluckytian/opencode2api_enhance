@@ -530,6 +530,13 @@ func freeTierModelsHandler(m *manager.Manager) http.HandlerFunc {
 	}
 }
 
+// freeTierStabilityHandler 今日稳定性计数与比率。
+func freeTierStabilityHandler(m *manager.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResp(w, m.EngineStabilityStatsOf())
+	}
+}
+
 func freeTierEngineConfigHandler(m *manager.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if err := m.WriteEngineConfig(); err != nil {
@@ -659,6 +666,8 @@ func registerHTTPRoutes(mux *http.ServeMux, managerInst *manager.Manager, plugin
 	mux.HandleFunc("/api/admin/free-tier/reset-warp-cooldown", loggingMiddleware(requireAuth(freeTierResetWarpCooldownHandler(managerInst))))
 	// 免费层可用模型清单：合并引擎 /v1/models 与它自写的 availability 探测结果
 	mux.HandleFunc("/api/admin/free-tier/models", loggingMiddleware(requireAuth(freeTierModelsHandler(managerInst))))
+	// 今日稳定性计数：429 / fallback / 流失败（来自引擎 stdout，增量扫描）
+	mux.HandleFunc("/api/admin/free-tier/stability", loggingMiddleware(requireAuth(freeTierStabilityHandler(managerInst))))
 
 	// 手动探测：对引擎发一次最小请求，用真实状态码判定模型可用性
 	mux.HandleFunc("/api/admin/free-tier/probe", loggingMiddleware(requireAuth(modelProbeHandler(managerInst))))

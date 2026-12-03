@@ -127,6 +127,19 @@ type Config struct {
 	// 与上面的区别：AttemptTimeout 管「拿到响应头之前」，这个管「已开始流式响应、
 	// 但迟迟没有第一个事件」。0 = 不启用该等待（引擎默认）。
 	EngineFirstEventTimeoutSec int `json:"engine_first_event_timeout_sec,omitempty"`
+	// EngineAnonymousConcurrency 匿名 lane 同时在跑的上游尝试上限。
+	//
+	// 为什么需要：2–3 个子代理并发时，每个请求都会在极短时间内消耗一个新 /64
+	// 的额度；默认压到 2，让请求排队而不是同时烧出口，429 率通常明显下降。
+	// nil = 默认 2；显式 0 = 关闭上限。引擎侧是信号量排队（不是拒绝），
+	// 排队受请求自身 300s deadline 约束。
+	EngineAnonymousConcurrency *int `json:"engine_anonymous_concurrency,omitempty"`
+	// EngineFallbackDirect 所有配置代理都失败后，最后再试一次直连（默认开启）。
+	//
+	// 解决的是「fallback 只有 Clash 7890 一个出口」：Clash 节点本身被 429 或
+	// 挂掉时，匿名 lane 没有任何后备。追加 direct 作为链尾至少能保住一条路。
+	// 若本机 IPv6 路由被 TUN 破坏，可把 engine_proxies 显式写成 direct4。
+	EngineFallbackDirect *bool `json:"engine_fallback_direct,omitempty"`
 	// EngineModelsRefreshSec 引擎模型目录刷新间隔（秒，0 = 默认 300）。
 	EngineModelsRefreshSec int `json:"engine_models_refresh_sec,omitempty"`
 	// EngineFreeOnly 只暴露/路由免费模型（写引擎 models.free_only）。
@@ -309,6 +322,10 @@ func (m *Manager) ConfigGet(key string) (string, error) {
 		return strconv.Itoa(cfg.EngineAttemptTimeoutSec), nil
 	case "engine_first_event_timeout_sec":
 		return strconv.Itoa(cfg.EngineFirstEventTimeoutSec), nil
+	case "engine_anonymous_concurrency":
+		return strconv.Itoa(engineAnonymousConcurrency(cfg)), nil
+	case "engine_fallback_direct":
+		return strconv.FormatBool(engineFallbackDirect(cfg)), nil
 	case "engine_warp_pool_size":
 		return strconv.Itoa(cfg.EngineWarpPoolSize), nil
 	case "engine_warp_source_ipv6":
@@ -456,6 +473,22 @@ func (m *Manager) ConfigSet(key, value string) error {
 			return fmt.Errorf("engine_first_event_timeout_sec 需在 0~600 之间（0 = 不启用）")
 		}
 		cfg.EngineFirstEventTimeoutSec = int(v)
+	case "engine_anonymous_concurrency":
+		v, err := parseInt()
+		if err != nil {
+			return err
+		}
+		if v < 0 || v > 64 {
+			return fmt.Errorf("engine_anonymous_concurrency 需在 0~64 之间（0 = 不限）")
+		}
+		n := int(v)
+		cfg.EngineAnonymousConcurrency = &n
+	case "engine_fallback_direct":
+		b, err := parseBool()
+		if err != nil {
+			return err
+		}
+		cfg.EngineFallbackDirect = &b
 	case "engine_warp_pool_size":
 		v, err := parseInt()
 		if err != nil {
@@ -672,6 +705,26 @@ func engineWarpAutoFallback(cfg Config) bool {
 	return *cfg.EngineWarpAutoFallback
 }
 
+// engineFallbackDirect 代理全失败后是否直连兜底（nil = 默认开启）。
+func engineFallbackDirect(cfg Config) bool {
+	if cfg.EngineFallbackDirect == nil {
+		return true
+	}
+	return *cfg.EngineFallbackDirect
+}
+
+// engineAnonymousConcurrency 匿名 lane 生效的并发上限：nil = 默认 2，
+// 显式 0 = 关闭上限。负数按 0 处理。
+func engineAnonymousConcurrency(cfg Config) int {
+	if cfg.EngineAnonymousConcurrency == nil {
+		return 2
+	}
+	if *cfg.EngineAnonymousConcurrency < 0 {
+		return 0
+	}
+	return *cfg.EngineAnonymousConcurrency
+}
+
 // engineWarpStack 引擎 WARP 出口栈（ipv6 默认；ipv4 走 Cloudflare NAT 公网地址；dual 双栈）。
 func engineWarpStack(cfg Config) string {
 	switch strings.ToLower(strings.TrimSpace(cfg.EngineWarpStack)) {
@@ -770,6 +823,10 @@ type ConfigView struct {
 	EngineAttemptTimeoutSec int `json:"engine_attempt_timeout_sec"`
 	// EngineFirstEventTimeoutSec 首个 SSE 事件等待上限（秒，0 = 不启用）。
 	EngineFirstEventTimeoutSec int `json:"engine_first_event_timeout_sec"`
+	// EngineAnonymousConcurrency 匿名 lane 并发上限（默认 2；0 = 不限）。
+	EngineAnonymousConcurrency int `json:"engine_anonymous_concurrency"`
+	// EngineFallbackDirect 代理全失败后是否直连兜底（默认 true）。
+	EngineFallbackDirect bool `json:"engine_fallback_direct"`
 }
 
 // ConfigViewOf 生成前端视图（密码脱敏为掩码）。
@@ -808,6 +865,8 @@ func (m *Manager) ConfigViewOf() ConfigView {
 		EngineWarpAutoFallback:          engineWarpAutoFallback(cfg),
 		EngineAttemptTimeoutSec:         cfg.EngineAttemptTimeoutSec,
 		EngineFirstEventTimeoutSec:      cfg.EngineFirstEventTimeoutSec,
+		EngineAnonymousConcurrency:      engineAnonymousConcurrency(cfg),
+		EngineFallbackDirect:            engineFallbackDirect(cfg),
 	}
 }
 
