@@ -153,7 +153,7 @@ func (m *Manager) ConsumeEngineMetrics() (int, error) {
 			continue
 		}
 		switch rawLine.Event {
-		case "request_routed", "free_tier_429_body", "warp_proxy_fallback", "stream_failed", "request_failed":
+		case "request_routed", "free_tier_429_body", "warp_proxy_fallback", "stream_failed", "request_failed", "anonymous_concurrency_acquired":
 			stabilityLines = append(stabilityLines, rawLine)
 		}
 		switch rawLine.Event {

@@ -127,6 +127,7 @@ jobs:
           #   4) direct-routes：direct4 / direct6 单栈直连（fallback 地址族可控）
           #   5) anonymous-concurrency：匿名 lane 并发上限（信号量，排队不拒绝）
           #   6) fallback-last：direct/direct4/direct6 只作为最后手段
+          #   7) request-limit：匿名槽位持有到整次模型调用结束（含流）
           # 必须在仓库根用 --directory 打补丁：在 git 工作树内 cd 进 engine-src 再
           # git apply，git 会把补丁路径解释为「仓库根相对」，目标落在当前目录之外时
           # 静默跳过并返回 0（Skipped patch ...），最终编出未打补丁的二进制。
@@ -172,6 +173,10 @@ jobs:
             echo "::error::fallback-last patch missing primaryCandidate"
             exit 1
           }
+          grep -q "acquireAnonymousRequest" engine-src/internal/gateway/upstream.go || {
+            echo "::error::request-limit patch missing acquireAnonymousRequest"
+            exit 1
+          }
           echo "toolchain: $(go version)"
           ( cd engine-src && CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
               go build -trimpath -ldflags "-s -w" -o ../bin/${{ matrix.engine_bin }} ./cmd/opencode2api )
@@ -190,7 +195,7 @@ jobs:
             echo "::error::engine binary lacks registrar stats; registrar-stats patch did not apply"
             exit 1
           fi
-          for marker in max_anonymous_concurrency DirectNetwork primaryCandidate; do
+          for marker in max_anonymous_concurrency DirectNetwork primaryCandidate acquireAnonymousRequest; do
             hits="$(grep -a -c "$marker" "bin/${{ matrix.engine_bin }}" || true)"
             echo "$marker hits in binary: ${hits:-0}"
             if [ "${hits:-0}" -lt 1 ]; then

@@ -65,6 +65,8 @@ type engineLogLine struct {
 	// WarpProxyFallback 事件的 WARP 侧状态/错误（用于区分「池空」与「429」）。
 	WarpStatus int    `json:"warp_status"`
 	WarpError  string `json:"warp_error"`
+	// AnonymousConcurrencyAcquired 事件排队等待的毫秒数。
+	WaitedMS int64 `json:"waited_ms"`
 }
 
 // engineLeg 一跳尝试（一次上游请求）。
