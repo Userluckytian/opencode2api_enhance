@@ -28,6 +28,8 @@ type EngineStabilityStats struct {
 	StreamFailed    int64  `json:"stream_failed"`
 	RequestFailed   int64  `json:"request_failed"`
 	Rotations       int64  `json:"rotations"`
+	QueueWaits      int64  `json:"queue_waits"`
+	QueueWaitMS     int64  `json:"queue_wait_ms"`
 	UpdatedAt       string `json:"updated_at,omitempty"`
 }
 
@@ -38,6 +40,7 @@ type EngineStabilityView struct {
 	QuotaRate      float64 `json:"quota_rate"`
 	FallbackRate   float64 `json:"fallback_rate"`
 	StreamFailRate float64 `json:"stream_fail_rate"`
+	QueueAvgMS     float64 `json:"queue_avg_ms"`
 }
 
 var engineStabilityMu sync.Mutex
@@ -105,6 +108,9 @@ func (st *EngineStabilityStats) recordEngineStabilityEvent(line engineLogLine) b
 		st.RequestFailed++
 	case "session_identity_rotated":
 		st.Rotations++
+	case "anonymous_concurrency_acquired":
+		st.QueueWaits++
+		st.QueueWaitMS += line.WaitedMS
 	default:
 		return false
 	}
@@ -125,6 +131,9 @@ func stabilityViewOf(st EngineStabilityStats) EngineStabilityView {
 		view.QuotaRate = float64(st.Quota429) / float64(st.Requests)
 		view.FallbackRate = float64(st.Fallbacks) / float64(st.Requests)
 		view.StreamFailRate = float64(st.StreamFailed) / float64(st.Requests)
+	}
+	if st.QueueWaits > 0 {
+		view.QueueAvgMS = float64(st.QueueWaitMS) / float64(st.QueueWaits)
 	}
 	return view
 }

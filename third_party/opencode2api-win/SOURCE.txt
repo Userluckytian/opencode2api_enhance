@@ -100,7 +100,16 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
              否则追加的 direct 可能按 affinity 哈希被首先选中，反而烧掉
              本机 IP 的额度。
 
-   适用    : 六个补丁按名称顺序应用后再编译；CI 会把补丁提交进 engine-src，
+   文件 7  : patches/07-request-limit.patch
+   改动    : internal/gateway/gateway.go（handleInference 全程持槽）
+             internal/gateway/upstream.go（acquireAnonymousRequest）
+   规模    : 3 文件，+85/−5 行（含 2 个测试；移除 05 的内在重复取槽）
+   作用    : 并发槽位从「单次上游尝试」提升为「整次模型调用」：流式响应
+             期间一直持有，响应体/流结束后才释放。子代理执行本地命令/工具
+             时引擎没有请求，自然不占槽位；排队的其他子代理可以补位。
+             诊断/探测请求旁路，不会被长流堵住。
+
+   适用    : 七个补丁按名称顺序应用后再编译；CI 会把补丁提交进 engine-src，
              因此 git archive 导出的源码与二进制一致（GPL-3.0 要求）。
 
 4) 构建命令（CI 与本仓库脚本 scripts/fetch-free-tier-engine.ps1 一致）

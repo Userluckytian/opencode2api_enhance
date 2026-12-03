@@ -127,12 +127,13 @@ type Config struct {
 	// 与上面的区别：AttemptTimeout 管「拿到响应头之前」，这个管「已开始流式响应、
 	// 但迟迟没有第一个事件」。0 = 不启用该等待（引擎默认）。
 	EngineFirstEventTimeoutSec int `json:"engine_first_event_timeout_sec,omitempty"`
-	// EngineAnonymousConcurrency 匿名 lane 同时在跑的上游尝试上限。
+	// EngineAnonymousConcurrency 同时进行的匿名模型调用上限（含流式生成）。
 	//
 	// 为什么需要：2–3 个子代理并发时，每个请求都会在极短时间内消耗一个新 /64
 	// 的额度；默认压到 2，让请求排队而不是同时烧出口，429 率通常明显下降。
-	// nil = 默认 2；显式 0 = 关闭上限。引擎侧是信号量排队（不是拒绝），
-	// 排队受请求自身 300s deadline 约束。
+	// nil = 默认 2；显式 0 = 关闭上限。引擎侧是信号量排队（不是拒绝）：
+	// 拿到槽位后才开始 300s 上游计时，流式响应结束才释放；子代理执行本地
+	// 命令/工具期间没有请求，不占槽位。
 	EngineAnonymousConcurrency *int `json:"engine_anonymous_concurrency,omitempty"`
 	// EngineFallbackDirect 所有配置代理都失败后，最后再试一次直连（默认开启）。
 	//
@@ -823,7 +824,7 @@ type ConfigView struct {
 	EngineAttemptTimeoutSec int `json:"engine_attempt_timeout_sec"`
 	// EngineFirstEventTimeoutSec 首个 SSE 事件等待上限（秒，0 = 不启用）。
 	EngineFirstEventTimeoutSec int `json:"engine_first_event_timeout_sec"`
-	// EngineAnonymousConcurrency 匿名 lane 并发上限（默认 2；0 = 不限）。
+	// EngineAnonymousConcurrency 匿名模型调用并发上限（默认 2；0 = 不限）。
 	EngineAnonymousConcurrency int `json:"engine_anonymous_concurrency"`
 	// EngineFallbackDirect 代理全失败后是否直连兜底（默认 true）。
 	EngineFallbackDirect bool `json:"engine_fallback_direct"`

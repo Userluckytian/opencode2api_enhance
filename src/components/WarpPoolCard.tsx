@@ -63,7 +63,7 @@ export default function WarpPoolCard({
       setAnonLimit(String(concurrency))
       setSavedRelay(relay.trim())
       setDirty(false)
-      toast(`已保存：出口池 ${size}，匿名并发 ${concurrency || '不限'}${relay.trim() ? `，UDP 中继 ${relay.trim()}` : ''}；点顶部「重启」生效`)
+      toast(`已保存：出口池 ${size}，模型调用并发 ${concurrency || '不限'}${relay.trim() ? `，UDP 中继 ${relay.trim()}` : ''}；点顶部「重启」生效`)
     } catch (e) {
       toast('保存失败：' + (e as Error).message, false)
     } finally {
@@ -187,7 +187,7 @@ export default function WarpPoolCard({
           />
         </label>
         <label className="space-y-1 block">
-          <span className="text-[12px] text-zinc-600">匿名并发上限（0 = 不限）</span>
+          <span className="text-[12px] text-zinc-600">匿名模型调用上限（含流式，0 = 不限）</span>
           <input
             type="number"
             min={0}
@@ -199,6 +199,7 @@ export default function WarpPoolCard({
             }}
             className="w-full px-3 py-2 rounded-lg border border-zinc-200 text-[13px]"
           />
+          <span className="text-[10px] text-zinc-400">命令/工具执行期间不占名额；排队请求会等待空位</span>
         </label>
         <label className="space-y-1 block">
           <span className="text-[12px] text-zinc-600">源 IPv6 前缀（/64，留空 = 不轮换）</span>
@@ -263,6 +264,10 @@ export default function WarpPoolCard({
             </span>
             <span className="text-zinc-500">轮换 <b>{stability.rotations}</b></span>
             <span className="text-zinc-500">请求失败 <b>{stability.request_failed}</b></span>
+            <span className={stability.queue_waits > 0 ? 'text-sky-700' : 'text-zinc-500'}>
+              排队 <b>{stability.queue_waits}</b>
+              {stability.queue_waits > 0 ? <span className="text-[11px]">（均 {(stability.queue_avg_ms / 1000).toFixed(1)}s）</span> : null}
+            </span>
           </div>
         </div>
       ) : null}

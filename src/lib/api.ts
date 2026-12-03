@@ -575,6 +575,10 @@ export type EngineStability = {
   stream_failed: number
   request_failed: number
   rotations: number
+  /** 匿名并发排队次数与累计/平均等待 */
+  queue_waits: number
+  queue_wait_ms: number
+  queue_avg_ms: number
   updated_at?: string
   /** 以下比率为事件数 / 请求数（0~1） */
   quota_rate: number

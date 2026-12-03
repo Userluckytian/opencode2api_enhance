@@ -47,7 +47,7 @@ func (m *Manager) effectiveWarpPoolSize(cfg Config) int {
 	return clampPoolSize(desired, len(nodes))
 }
 
-// effectiveAnonymousConcurrency 引擎实际写入的匿名并发上限。
+// effectiveAnonymousConcurrency 引擎实际写入的匿名模型调用并发上限。
 //
 // 旧引擎不认识这个字段，写了会因 DisallowUnknownFields 启动失败；能力探测
 // 不到时按 0（不限）下发，保持向后兼容。
