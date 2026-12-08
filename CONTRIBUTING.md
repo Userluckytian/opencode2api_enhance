@@ -47,6 +47,19 @@ make release-snapshot VERSION=v0.0.0-dev
 - 描述使用**中文**，祈使语气，结尾不加句号
 - 首行尽量不超过 50 字符
 
+### 提交邮箱（GitHub 归属）
+
+GitHub 按提交的 **author email** 归属贡献者。请使用账号已绑定的邮箱，或带账号 ID 的 noreply 地址：
+
+```bash
+# 本仓库维护者示例；贡献者请换成自己的数字 ID 和用户名
+git config user.email "66506773+Userluckytian@users.noreply.github.com"
+```
+
+- 正确格式：`<数字ID>+<用户名>@users.noreply.github.com`
+- **不要用** `<用户名>@users.noreply.github.com`：GitHub 会按用户名匹配，可能归到同名的陌生人账号，造成「贡献者列表里多出一个人」。
+- 提交前用 `git config user.email` 确认。若历史提交已经归属错误，需要重写这些提交并 `git push --force-with-lease`，先与维护者协调。
+
 ## 推送时弹出「Select an account」
 
 **现象**：`git push`（或 IDE 的提交/同步）每次都弹 GCM 窗口让你选账号：
