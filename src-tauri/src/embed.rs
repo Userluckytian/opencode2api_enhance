@@ -61,7 +61,7 @@ pub fn ensure_binaries(bin_dir: &Path) -> Result<bool> {
 fn ensure_file(dir: &Path, name: &str, data: &[u8]) -> Result<bool> {
     let path = dir.join(name);
     // 内容级校验：仅比大小可能因不同构建恰好同长而漏更新（导致旧版残留）。
-    // 比较关键区段哈希（取首/中/尾三段的 FNV-1a），避免整文件读取大对象。
+    // 已释放文件本来就要整份读入才能核对，直接逐字节比较，避免抽样哈希漏检改动。
     let need_write = match fs::read(&path) {
         Ok(existing) => !same_content(&existing, data),
         Err(_) => true,
@@ -84,27 +84,44 @@ fn ensure_file(dir: &Path, name: &str, data: &[u8]) -> Result<bool> {
     }
 }
 
-/// 分段 FNV-1a 哈希比较（首 1KB / 中 1KB / 尾 1KB，外加长度）。
-/// 足够区分不同构建产物；不读全量大文件。
+/// 完整内容比较：长度不同或任一字节不同都视为需要重写。
+/// 不抽样，避免中段以外被替换的同长二进制漏更新。
 fn same_content(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    hash_sample(a) == hash_sample(b)
+    a == b
 }
 
-fn hash_sample(d: &[u8]) -> u64 {
-    let n = d.len();
-    let mut h: u64 = 0xcbf29ce484222325;
-    for s in [0usize, n / 2, n.saturating_sub(1024)] {
-        let end = (s + 1024).min(n);
-        if s >= n {
-            continue;
-        }
-        for &b in &d[s..end] {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_content_detects_same_length_change() {
+        let mut a = vec![0u8; 4096];
+        let b = a.clone();
+        assert!(same_content(&a, &b));
+        // 首/中/尾抽样区间之外的同长改动也必须被发现。
+        a[1500] = 1;
+        assert!(!same_content(&a, &b));
     }
-    h
+
+    #[test]
+    fn ensure_file_rewrites_same_length_changed_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "opencode2api-embed-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let old = vec![0u8; 4096];
+        let mut new = old.clone();
+        new[1500] = 1;
+        fs::write(dir.join("engine.bin"), &old).unwrap();
+        assert!(ensure_file(&dir, "engine.bin", &new).unwrap());
+        assert_eq!(fs::read(dir.join("engine.bin")).unwrap(), new);
+        assert!(!ensure_file(&dir, "engine.bin", &new).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

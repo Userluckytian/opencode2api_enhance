@@ -1,4 +1,4 @@
-# prepare-portable.ps1
+﻿# prepare-portable.ps1
 # ============================================================
 # One-command portable test package builder for opencode2api.
 # The portable build runs on the isolated 48200 slot and its own
