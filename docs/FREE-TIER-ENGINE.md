@@ -25,24 +25,25 @@ v2.0.0 起，OpenCode 免费层不再由本仓库自研网关实现，改由**�
 
 ## 二、为什么引擎是独立进程（GPL 隔离）
 
-**现役上游**：`jasonxu114514/opencode2api`（<https://github.com/jasonxu114514/opencode2api>），
-固定提交 `b296a61`（v1.4.7），许可证 **GPL-3.0**。CI 与
-`scripts/fetch-free-tier-engine.ps1` 都按该提交源码构建，产物名沿用历史名
-`opencode2api-win`（`bin/opencode2api-win[.exe]`），仅为兼容旧脚本与目录约定。
-
-历史分叉 `wbi35772/opencode2api-win`（v1.4.6 + 分叉补丁）已于 2026-11-11 起 404，
-自 v2.0.5 起**不再使用**；目录名 `third_party/opencode2api-win/` 保留未改，避免
-破坏打包脚本与已发布产物的路径。
+**固定来源**：引擎构建自仓库内快照
+`third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz`
+（SHA256 `e675f4b68667dbc274984d7d70baf873b4cb44f42eb389c2ef933eb343fa362c`，
+对应提交 `1a208acbda4346e9492a6ad5266a46b70b21642f`，标签 `v1.5.1-win.1`），
+再按显式顺序应用 `third_party/opencode2api-win/patches/` 下的 `01`–`08` 补丁。
+上游血缘为 `jasonxu114514/opencode2api`（GPL-3.0）；历史分叉
+`wbi35772/opencode2api-win` 自 2026-11-25 起再次 404，仓库名与产物名
+`opencode2api-win` 保留，避免破坏脚本与打包路径。
 
 血脉祖先 `6Kmfi6HP/opencode2api`（v0.11 前后）**不是**本项目的运行时上游：
 其许可证为 All rights reserved（明确未授予复制/修改/分发/使用），且配置与
 `/healthz` 契约与本项目托管层不兼容。详见仓库根 README「引擎血统与上游」。
 
-本项目**不链接、不内联、不修改**引擎源码：管理器只做三件事——按配置写出
-`config.json`、以子进程方式 `exec`（参数 `-config <路径>`）、通过 127.0.0.1 的
-HTTP 做健康检查与统计。这属于 GPL-3.0 下的**聚合分发（mere aggregation）/
-使用独立程序**，管理面板自身许可证不受传染；作为对价，发行包必须随附
-`third_party/opencode2api-win/`（`LICENSE` + `SOURCE.txt` + `README.md` + 源码包）。
+本项目**不链接、不内联**引擎源码；构建时只对独立解包副本应用仓库登记的
+补丁并编译为独立进程。管理器只做三件事——按配置写出 `config.json`、以子进程
+方式 `exec`（参数 `-config <路径>`）、通过 127.0.0.1 的 HTTP 做健康检查与统计。
+这属于 GPL-3.0 下的**聚合分发（mere aggregation）/ 使用独立程序**，管理面板
+自身许可证不受传染；作为对价，发行包必须随附 `third_party/opencode2api-win/`
+（`LICENSE` + `SOURCE.txt` + `README.md` + 与二进制同源的源码包）。
 详见该目录内声明。
 
 ## 三、运行目录
@@ -60,26 +61,71 @@ HTTP 做健康检查与统计。这属于 GPL-3.0 下的**聚合分发（mere ag
 可执行文件由 Rust 壳释放到 **exe 同级 `bin/opencode2api-win[.exe]`**，找不到时
 免费层不可用（面板会提示，不影响其他功能）。
 
-## 四、安装 / 更新引擎
+## 四、安装 / 更新 / 验证 / 回滚
 
-本地（Windows，需 git + go ≥ 1.24 + 网络）：
+本地构建（Windows；需要 Git for Windows、Go ≥ 1.24、GNU tar）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\fetch-free-tier-engine.ps1
+# 也可显式指定绝对输出路径（脚本会按绝对路径处理，不再拼到仓库根下）：
+powershell -ExecutionPolicy Bypass -File scripts\fetch-free-tier-engine.ps1 -OutBin C:\tmp\opencode2api-win.exe
 ```
 
-产物 `bin\opencode2api-win.exe`；随后 `cargo build`（`build.rs` 检测到文件才注册
-cfg `embed_free_tier_engine`，缺失时只给 warning，不会编译失败）。
-便携打包 `scripts\prepare-portable.ps1` 会在缺失时自动调用上面的脚本。
+脚本校验快照 SHA256、严格按 `01`–`08` 顺序检查/应用/反向检查补丁、校验源码
+标记，再以 `CGO_ENABLED=0`、`GOWORK=off`、`GOTOOLCHAIN=local`、`GOFLAGS=""`
+构建并安装到 `bin\opencode2api-win.exe`；构建后用 `go version -m` 核对
+`CGO_ENABLED=0` 与目标 `GOOS/GOARCH`，并打印源码基线（commit + snapshot
+SHA256）、补丁清单、工具链版本与 buildinfo。任何补丁缺失、未登记或断言失败
+都会直接失败，不会产出未打补丁/少补丁的二进制；`-SkipClone` 复用已解包工作树
+时也要求完成态标记通过。
 
-CI（`.github/workflows/build-release.yml`）按矩阵交叉构建三平台：
-`windows/amd64`、`linux/amd64`、`darwin/arm64`，并导出与构建完全一致的源码包
-`opencode2api-win-source.tar.gz` + `COMMIT.txt`，随 Release 一起分发。
+随后 `cargo build`（`build.rs` 检测到文件才注册 cfg `embed_free_tier_engine`，
+缺失时只给 warning，不会编译失败）。便携打包 `scripts\prepare-portable.ps1`
+会在缺失时自动调用上面的脚本。`embed.rs` 释放二进制时按**完整内容**比较，
+同长度的不同构建也会覆盖旧文件，不依赖抽样哈希。
 
-换版本时**三处同步**（缺一不可，否则 SOURCE.txt 与实物不符）：
-1. 覆盖 `bin/opencode2api-win[.exe]`；
-2. `third_party/opencode2api-win/SOURCE.txt` 的 commit；
-3. `scripts/fetch-free-tier-engine.ps1` 的 `-Commit` 默认值与 workflow 的 `ENGINE_COMMIT`。
+CI（`.github/workflows/build-release.yml`）对四个目标交叉构建：
+`windows/amd64`、`linux/amd64`、`darwin/arm64`、`darwin/amd64`。流程与本地一致：
+校验快照 SHA256 → 显式 `01`..`08` 严格应用与反向检查 → 源码断言 → 在宿主平台
+运行引擎 `go test -count=1 ./...` → 交叉编译并核对 buildinfo → 从同一棵
+`engine-src` 导出 `opencode2api-win-source.tar.gz`，`COMMIT.txt` 记录快照/源码包/
+补丁/二进制 SHA256、工具链、目标与 buildinfo，随 Release 一起分发。
+
+本地验证命令（仓库根）：
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+# 引擎测试（对已解包并打完补丁的源码树）
+(cd third_party/opencode2api-win/worktree && GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=0 go test -count=1 ./...)
+```
+
+以上是仓库与引擎构建/测试命令；**不要**用测试或脚本启动/重启生产服务，也不要
+执行真实外部模型推理。前端交互改动另跑 `npm run build`，Tauri/嵌入改动由主代理
+重新 `cargo build` 并做真机验收。
+
+**版本可追溯**：以脚本/CI 输出和 `COMMIT.txt` 为准，至少记录 `go version`、
+`go version -m <binary>`、`CGO_ENABLED=0`、目标 `GOOS/GOARCH`、源码基线
+`1a208ac…`、快照 SHA256、全部补丁名与各自 SHA256、产物 SHA256。换基线/补丁时
+同步改 `SOURCE.txt`、脚本 `-Commit`/`$PinnedCommit`、快照文件与 `$PatchNames`、
+workflow 的显式补丁列表和文档，缺一不可。
+
+**现网版本记录（2026-12-23 主代理核验）**：某机 40080 实际安装引擎的
+`go version -m` 为 `go1.24.13`、模块
+`opencode2api v0.0.0-20261203080121-0082939cbd39+dirty`、
+`vcs.revision=0082939cbd399d38ca1c7fbfca371d0a9c62bd9d`（`modified=true`）、
+`CGO_ENABLED=0`；二进制 SHA256 为
+`99A59CB257E4E4AA4F3EBFE81EE4E75FDF34A803873EC394FFB0CFA45D7A1965`。
+它**不是**本仓库 `1a208ac` + `01`..`08` 的候选构建，不能宣称与候选等价；
+候选上线前必须完成配置/协议兼容验收（尤其 `DisallowUnknownFields` 字段集、
+`/healthz` 与代理/注册行为）并准备好回滚，不得直接覆盖。
+
+**回滚**：上线前先记录当前 `bin/opencode2api-win[.exe]` 的 SHA256、`go version -m`
+与对应发行版本/源码包，并保留上一版二进制与 `COMMIT.txt`/源码包；如需回滚，
+停止管理器与引擎服务后恢复上一版二进制（连同其对应内嵌构建），重新打包并核对
+SHA256/buildinfo，再启动验证 `/healthz` 与配置可被旧引擎接受。不要混用旧二进制
+与新补丁配置，也不要用未验收候选覆盖现网版本。
 
 ## 五、WARP 与出口代理
 
@@ -88,6 +134,33 @@ CI（`.github/workflows/build-release.yml`）按矩阵交叉构建三平台：
   被限流后自动冷却替换。
 - **出口代理**：多行，每行一个（默认 `direct`）；关闭 WARP 时免费通道回落到该列表。
 保存后面板重写配置并重启引擎生效。
+
+### 三态出口阶梯与 Clash 接管（2026-12-23）
+
+免费层出口按三档阶梯走，全部在「OpenCode」页配置，无需手改 `config.json`：
+
+| 档位 | 触发条件 | 引擎配置 | 行为 |
+|------|---------|---------|------|
+| **直连起步** | 未 Clash 接管（默认） | `warp.enabled=false`、`proxies=["direct"]` | 匿名流量直接用本机公网 IP；无 90s 首注册等待，开箱即用。家宽额度按本机 IP 记账，耗尽需等上游恢复 |
+| **WARP 优先** | 已 Clash 接管 | `warp.enabled=true` + 注册源=接管节点 | 每出口一个独立 /64，额度轮换、烧穿自动补新 |
+| **直连兜底** | WARP 池全冷却（既有） | 引擎匿名游标 + `auto_fallback` | 自动回落本机 IP，不断服，出口恢复后再上 WARP |
+
+判定单一来源：`warpModeOn = clash_reg_enabled && engine_warp_enabled`。`buildEngineConfigBytes`
+未接管时强制写出直连配置，**忽略**用户配的 `engine_proxies`（防止误把家宽之外的代理当免费出口）。
+
+**Clash 接管**（管理面 `/api/admin/clash-reg/*`，见 [API.md](API.md)）：用 Clash 外部控制 API
+把订阅节点接管为 WARP 注册源，全程只读、不切换用户业务分组。
+
+- 节点服务器地址来源：mihomo `/proxies` 出于安全**不返回 server/IP**，故接管需订阅原文补全；
+  实现按「粘贴内容 → Clash Verge 本机 profile 自动发现 → 订阅缓存」回退
+  （`clashreg.go:grabClashSubscription` / `findVergeProfileContent`，读
+  `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\profiles\<current>.yaml`）。
+- 选源过滤：默认剔除 Cloudflare 段（CF 出口对 WARP 注册无效）、要求 UDP、按实测延迟排序去重。
+- 巡查：每 ~5 分钟评估各槽位节点延迟/存活，劣化者换下一名真水源，**只热重载 mihomo、不重启引擎**。
+- 停用接管（`clash_reg_enabled=false`）后引擎异步重启回直连；未接管时 `retry-warp` 返回 409 并引导。
+- 安全：外部控制地址仅允许本机/局域网（防 SSRF）；`clash_auth_token` 只写不读，任何接口回 `******`。
+
+---
 
 ### 通道：v2.0.9 起只有匿名（WARP / 代理出口）
 
@@ -107,7 +180,7 @@ CI（`.github/workflows/build-release.yml`）按矩阵交叉构建三平台：
 | **WARP 优先**（默认） | 恒为 `true` | 请求先走**匿名通道**（WARP 出口）→ 不通才按 `KeyTiers` 顺序打 key |
 | 密钥优先 | 仅当无 key 时为 `true` | 只用 key（v2.1 之前的行为），保留作回退档 |
 
-引擎侧的依据（上游 `jasonxu114514/opencode2api` v1.4.7 / `b296a61`）：
+引擎侧的依据（上游快照 `1a208ac` + 本仓库补丁，见 `SOURCE.txt`）：
 
 - 路由只有 `anonymous=true` 才建匿名路由，否则直接建密钥路由
   （`internal/models/catalog.go:282-291`）—— 所以「配了 key 又关掉 anonymous」
@@ -174,4 +247,10 @@ WARP 不可用时每条请求都要先陪跑一次失败的匿名尝试才落到
 
 引擎状态字段（面板/OpenCode 免费层页读取）：`state` / `running` / `healthy` / `pid` /
 `version` / `model_total` / `warp_status` / `warp_active` / `warp_cooling` / `bin_path` / `bin_exists`。
+
+三态与 08 生命周期新增字段（旧引擎/旧后端无值时面板退回粗粒度显示，不报错）：
+`egress_mode`（`warp`/`direct`）、`direct_egress_ip`（直连模式本机出口）、
+`warp_state`（`ready`/`recovering`/`cooling`/`unavailable`）、`warp_refilling` /
+`warp_pending_replacements` / `warp_refill_paused`（补池单飞/待替换/退避暂停）。
+面板用 `warpPoolPhase` 归一成一个相位徽章（补池中/退避中/恢复中/就绪/池空）。
 

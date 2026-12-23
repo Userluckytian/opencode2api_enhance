@@ -33,11 +33,37 @@
 
 ## 节点导入（管理）
 
+> **2026-12-23 校订**：本节原引用的 `clash_parse.go:ListNodesWithGroup`、
+> `/subscriptions/import-links`、`/local-profiles` 已随旧自研后端一起
+> 在 `ded4d0e` 移除。现行节点导入 = `/api/admin/node-pool/import`
+> （`{url}` 或 `{content}`，解析见 `nodepool.go:ImportNodePool` / `parseClashProxies`）。
+> Clash 外部控制与 Verge profile 的读取现由「Clash 接管」实现，见下节。
+
 节点池的节点来源共四类：① Clash 外部控制 API（`clash_external_url`）② Clash Verge 默认 profiles 目录
-③ 本管理器的订阅缓存 ④ **本地代理文件**（用户显式指定路径，见下）。合并顺序与去重规则见
-`core/manager/clash_parse.go:ListNodesWithGroup`（外部 API 优先，其余来源补缺，最后按 `(group, name)` 排序）。
+③ 本管理器的订阅缓存 ④ 用户粘贴的订阅/YAML/链接文本（走 `node-pool/import` 的 `content`）。
+
+### Clash 接管 WARP 注册源（管理）
+
+「OpenCode」页的 Clash 接管弹窗使用（`requireAuth` 鉴权；实现见 `core/manager/clashreg.go`，
+行为文档见 [FREE-TIER-ENGINE.md](FREE-TIER-ENGINE.md) 三态阶梯一节）：
+
+| 路由 | 方法 | 请求 | 说明 |
+| --- | --- | --- | --- |
+| `/api/admin/clash-reg/preview` | `POST` | `{url, secret}` | 只读预览：`{nodes:[{name,type,server,port,udp,ip,cf,delay,alive}], summary:{total,unique_ip,valid,cf}}`。尽量从本机订阅原文补 server/IP/CF |
+| `/api/admin/clash-reg/apply` | `POST` | `{url, secret, count?, exclude_cf?, udp_only?, restart?, subscription_content?}` | 一键接管：取订阅（粘贴 > Verge profile 自动发现 > 缓存）→ 过滤选源 → `node-pool/import`+`apply` → 解锁 WARP 模式。缺订阅返回 `{status:"need_subscription", note}`（200，非错误）；成功返回 `{status:"ok", imported, slots:[{port,ip,alive}], engine_restarted, note}` |
+| `/api/admin/clash-reg/stop` | `POST` | `{}` | 停用接管 → 引擎异步重启回直连起步，warning 提示 |
+| `/api/admin/clash-reg/status` | `GET` | — | `{enabled, url_set, last_sync, node_count, slots:[{port,ip,delay,alive,fail}], warning}`；不含 secret |
+| `/api/admin/free-tier/direct-probe` | `GET` | — | 直连自检（绕开一切代理）：`{reachable, egress_ip, latency_ms, error?}` |
+
+- 安全边界：`url` 仅接受本机/局域网（防 SSRF）；只读 Clash API（不调用任何切换分组的写接口）；
+  `clash_auth_token` 只写不读，`config` 接口回显固定 `******`。
+- 巡查：接管启用后每 ~5 分钟自动评估槽位节点延迟/存活，劣化换源仅热重载 mihomo，不重启引擎。
 
 ### 批量粘贴代理链接
+
+> ⚠️ 路由 `POST /api/admin/subscriptions/import-links` 已随旧自研后端移除（`ded4d0e`）。
+> 现行等价：把链接/YAML/base64 文本作为 `content` 传给 `/api/admin/node-pool/import`。
+> 下方描述保留备查。
 
 `POST /api/admin/subscriptions/import-links`
 
@@ -64,6 +90,9 @@
   （删除会同步清理该分组节点与使用中的实例）。
 
 ### 本地代理文件 / 目录
+
+> ⚠️ 以下 `/api/admin/local-profiles*` 路由已随旧自研后端移除（`ded4d0e`），保留描述备查；
+> 本机文件的读取现由 Clash 接管的 Verge profile 自动发现承担（见上节）。
 
 | 路由 | 方法 | 说明 |
 | --- | --- | --- |
