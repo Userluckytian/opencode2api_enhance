@@ -586,6 +586,41 @@ export type EngineStability = {
   stream_fail_rate: number
 }
 
+/**
+ * 出口池生命周期相位（08 引擎起在 /healthz.warp 暴露细分状态）。
+ * 把 warp_state / refilling / pending_replacements / refill_paused 归一成一个
+ * UI 相位，供顶栏徽章与出口池卡片共用，避免两处各写一套判定口径。
+ *
+ * 字段缺失（旧引擎）时返回 ''，调用方据此退回原有的粗粒度显示。
+ */
+export type WarpPhase =
+  | 'ready' // 全部就绪
+  | 'refilling' // 正在补池（单飞，正常自愈中）
+  | 'paused' // 退避暂停（重复出口/注册限流，保护而非故障）
+  | 'degraded' // 有出口可用但未满目标
+  | 'recovering' // 恢复中（有排队替换或整体未就绪）
+  | 'empty' // 池空：无可用出口
+  | '' // 未知（旧引擎无该字段）
+
+export function warpPoolPhase(s?: Pick<
+  FreeTierEngineStatus,
+  'warp_state' | 'warp_refilling' | 'warp_pending_replacements' | 'warp_refill_paused' | 'warp_active' | 'warp_size' | 'warp_cooling'
+> | null): WarpPhase {
+  if (!s || !s.warp_state) return ''
+  const active = s.warp_active ?? 0
+  const target = s.warp_size ?? 0
+  const paused = Boolean(s.warp_refill_paused)
+  const refilling = Boolean(s.warp_refilling)
+  const pending = (s.warp_pending_replacements ?? 0) > 0
+  // 先给「为什么是这个数」定性：退避/补池是自愈动作，优先级高于「空/未满」的计数结论。
+  // 否则池暂时为空、但正在退避时会被误报成「无可用出口」这种需要用户处理的状态。
+  if (paused) return 'paused'
+  if (pending) return 'recovering'
+  if (active <= 0) return refilling ? 'refilling' : 'empty'
+  if (target > 0 && active < target) return refilling ? 'refilling' : 'degraded'
+  return 'ready'
+}
+
 /** 免费层引擎（40080）状态 */
 export type FreeTierEngineStatus = {
   /** stopped | starting | ready | failed */
@@ -612,6 +647,18 @@ export type FreeTierEngineStatus = {
   warp_standby: number
   warp_active: number
   warp_cooling: number
+  /** 出口池生命周期细分状态（08 引擎起有值）：ready | recovering | cooling | unavailable */
+  warp_state?: string
+  /** 后台补池正在进行（单飞） */
+  warp_refilling?: boolean
+  /** 被惩罚、排队等待替换的出口数 */
+  warp_pending_replacements?: number
+  /** 补池处于退避/暂停窗口（重复出口、注册限流等），属正常保护而非故障 */
+  warp_refill_paused?: boolean
+  /** 出口模式（三态阶梯）：warp=已 Clash 接管 | direct=直连起步（新后端才有） */
+  egress_mode?: 'warp' | 'direct'
+  /** 直连模式下的本机公网出口 IP（探测器缓存；旧后端/探测失败为空） */
+  direct_egress_ip?: string
   /** 管理器正在重启引擎（stop→start→等健康）：驱动「重启中」并禁用重启按钮 */
   restarting: boolean
   /** 实际下发的 UDP 中继（空 = 直连） */
@@ -1404,4 +1451,83 @@ export const api = {
 
   // 清除数据（1=运行数据, 2=+实例记录, 3=全部重置）
   dataClean: (level: 1 | 2 | 3) => req<void>('POST', '/data/clean', { level }),
+
+  // Clash 外部控制接管 WARP 注册源
+  clashRegPreview: (url: string, secret: string) =>
+    req<ClashRegPreview>('POST', '/clash-reg/preview', { url, secret }),
+  clashRegApply: (body: ClashRegApplyReq) =>
+    req<ClashRegApplyResult>('POST', '/clash-reg/apply', body),
+  clashRegStop: () => req<{ status: string }>('POST', '/clash-reg/stop', {}),
+  clashRegStatus: () => req<ClashRegStatus>('GET', '/clash-reg/status'),
+  /** 直连起步自检：本机不经代理能否访问上游 + 出口 IP（引导卡用）。 */
+  freeTierDirectProbe: () => req<DirectProbeResult>('GET', '/free-tier/direct-probe'),
+}
+
+export type DirectProbeResult = {
+  reachable: boolean
+  egress_ip?: string
+  latency_ms: number
+  error?: string
+}
+
+// ─── Clash 外部控制接管 WARP 注册源（/api/admin/clash-reg/*） ─────────
+
+export type ClashRegNode = {
+  name: string
+  type: string
+  server: string
+  port: number
+  udp: boolean
+  ip: string
+  cf: boolean
+  delay: number
+  alive: boolean
+}
+
+export type ClashRegPreviewSummary = {
+  total: number
+  unique_ip: number
+  valid: number
+  cf: number
+}
+
+export type ClashRegPreview = {
+  nodes: ClashRegNode[]
+  summary: ClashRegPreviewSummary
+  error?: string
+}
+
+export type ClashRegApplyReq = {
+  url: string
+  secret: string
+  count?: number
+  exclude_cf?: boolean
+  udp_only?: boolean
+  restart?: boolean
+  subscription_content?: string
+}
+
+export type ClashRegApplyResult = {
+  status: string
+  imported: number
+  slots: { port: number; ip: string; alive: boolean }[]
+  engine_restarted: boolean
+  note: string
+}
+
+export type ClashRegSlot = {
+  port: number
+  ip: string
+  delay: number
+  alive: boolean
+  fail: number
+}
+
+export type ClashRegStatus = {
+  enabled: boolean
+  url_set: boolean
+  last_sync: string
+  node_count: number
+  slots: ClashRegSlot[]
+  warning?: string
 }
