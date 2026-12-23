@@ -109,15 +109,49 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
              时引擎没有请求，自然不占槽位；排队的其他子代理可以补位。
              诊断/探测请求旁路，不会被长流堵住。
 
-   适用    : 七个补丁按名称顺序应用后再编译；CI 会把补丁提交进 engine-src，
-             因此 git archive 导出的源码与二进制一致（GPL-3.0 要求）。
+   文件 8  : patches/08-pool-lifecycle.patch
+   改动    : 节点池生命周期修复（具体改动见补丁文件；构建时按序应用）
+   规模    : 见补丁文件
+   作用    : 修复节点池生命周期问题；脚本与 CI 要求该补丁存在且和 01..07
+             一起按顺序应用，缺失或出现未登记补丁都会直接失败。
 
-4) 构建命令（CI 与本仓库脚本 scripts/fetch-free-tier-engine.ps1 一致）
+   适用    : 八个补丁按名称顺序 01..08 应用后再测试/编译；CI 会把补丁应用到
+             engine-src 后从其同一棵树导出源码包（GPL-3.0 要求）。
+             当前 08 补丁文件尚未落盘时，脚本/CI 会在「缺少必需补丁」处失败，
+             不会产出少补丁的二进制。
+
+3c) 现网部署版本核验（2026-12-23，主代理实测）
+   某机 40080 实际安装引擎的 go version -m 为：
+     go1.24.13
+     mod  opencode2api v0.0.0-20261203080121-0082939cbd39+dirty
+     vcs.revision=0082939cbd399d38ca1c7fbfca371d0a9c62bd9d
+     modified=true
+     CGO_ENABLED=0
+   该二进制 SHA256：
+     99A59CB257E4E4AA4F3EBFE81EE4E75FDF34A803873EC394FFB0CFA45D7A1965
+
+   它不是本仓库 1a208ac + 01..08 的候选构建，也无法证明对应 1a208ac；
+   候选与现网不等价。上线前必须另行完成配置/协议兼容验收（字段集、
+   /healthz、代理与注册行为等）并准备回滚，不能直接覆盖现网。
+
+4) 构建/测试命令（CI 与本仓库脚本 scripts/fetch-free-tier-engine.ps1 一致）
    tar -xzf third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz -C engine-src
-   git apply -p1 --directory=engine-src \
-       third_party/opencode2api-win/patches/01-registration-proxies.patch
-   ( cd engine-src && CGO_ENABLED=0 GOOS=<os> GOARCH=<arch> \
+   # 补丁按显式顺序 01-registration-proxies.patch ... 08-pool-lifecycle.patch；
+   # 每个补丁 apply --check -> apply -> apply --reverse --check，缺失/未登记即失败。
+   for p in .../01-registration-proxies.patch .../08-pool-lifecycle.patch; do
+       git apply -p1 --directory=engine-src --check "$p"
+       git apply -p1 --directory=engine-src "$p"
+       git apply -p1 --directory=engine-src --reverse --check "$p"
+   done
+   # 引擎测试（在解包+打完补丁的源码树；CGO 关闭、隔离 Go 工作区/工具链）
+   ( cd engine-src && GOWORK=off GOTOOLCHAIN=local GOFLAGS= CGO_ENABLED=0 \
+       go test -count=1 ./... )
+   ( cd engine-src && GOWORK=off GOTOOLCHAIN=local GOFLAGS= CGO_ENABLED=0 \
+       GOOS=<os> GOARCH=<arch> \
        go build -trimpath -ldflags "-s -w" -o ../opencode2api-win ./cmd/opencode2api )
+   # 构建溯源：确认 CGO 关闭、目标一致，并打印工具链/构建信息
+   go version
+   go version -m opencode2api-win
 
    注意：解包目录若在 git 工作树内，**不要** cd 进去再 `git apply`。git 会把补丁
    路径解释为「仓库根相对」，目标落在当前目录之外时它会静默跳过并返回 0
@@ -130,30 +164,39 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
    产物自检：`grep -a registration_proxies opencode2api-win` 必须命中
    （Go 会把 struct tag 编进二进制；CI 也用它防止补丁静默失效）。
 
-   GPL 源码包：CI 从「解包 + 打补丁」后的同一棵树执行 tar，因此
-   opencode2api-win-source.tar.gz 与二进制逐字节对应（含本目录 patches/ 的补丁效果）。
+   GPL 源码包：CI 从「解包 + 打补丁」后的同一棵 engine-src 执行 tar，因此
+   opencode2api-win-source.tar.gz 与二进制对应（含本目录 patches/ 的补丁效果）；
+   COMMIT.txt 同时记录快照/源码包/补丁/二进制 SHA256、工具链、目标平台与
+   buildinfo（go version -m）。
+
+   回滚：上线前保留上一版二进制及其 COMMIT.txt/源码包并记录 SHA256 与
+   go version -m；回滚时停止管理器与引擎，恢复上一版二进制后重新打包并核对
+   哈希/buildinfo，再验证旧引擎接受当前配置。不要混用旧二进制与新补丁配置。
 
 5) 与本项目（opencode2api_enhance，管理面板）的关系 —— mere aggregation
    - 引擎是**独立可执行程序**，由管理器以子进程方式启动（参数
      `-config <runtime/free-tier/config.json>`），二者只通过 127.0.0.1 上的
      HTTP/OpenAI 兼容接口通信。
-   - 本项目**不链接、不内联、不派生**引擎源码：没有把引擎代码编进管理器
-     二进制，也没有修改其源码后重新发布（仅按固定提交原样构建）。
+   - 本项目**不链接、不内联**引擎源码，也没有把引擎代码编进管理器二进制；
+     构建时仅在独立解包副本上按登记补丁修改（补丁与补丁后的完整源码包随
+     发行物分发），再编译为独立可执行程序由管理器以子进程方式启动。
    - 因此在 GPL-3.0 下这属于「聚合分发（mere aggregation）」/「使用一个
      独立程序」，管理面板自身的许可证不受 GPL 传染；相应地我们必须分发
-     本目录（LICENSE + 本声明 + 上游源码包）。
+     本目录（LICENSE + 本声明 + 上游快照/补丁对应源码包）。
    - 运行数据全部落在管理器数据目录下的引擎专属工作目录：
      %APPDATA%/opencode2api-manager/runtime/free-tier/
      （引擎在该目录读写 config.json 及 models.catalog / rotation /
        availability 等状态文件）
 
 6) 获取完整对应源码
-   - 上游仓库按上述提交可见：
-     https://github.com/jasonxu114514/opencode2api/tree/b296a61d0e3ef93b4df58e298be2c4e34e397322
+   - 权威来源是本仓库内固定快照
+     third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz（sha256 见第 2 节），
+     加本目录 patches/ 的 01..08 补丁；历史上游 wbi35772/opencode2api-win 已再次
+     404，血脉上游为 jasonxu114514/opencode2api（GPL-3.0），不再引用易漂移的分支链接。
    - CI（GitHub Actions: .github/workflows/build-release.yml）在每次发行
-     构建时用 `git archive` 导出「与本次二进制完全一致」的源码包，并一并
-     上传：文件名 opencode2api-win-source.tar.gz，同目录 COMMIT.txt 记录
-     完整 sha。
+     构建时校验快照、按序严格应用补丁并运行引擎测试，再从同一棵 engine-src
+     导出源码包并上传：文件名 opencode2api-win-source.tar.gz，同目录 COMMIT.txt
+     记录快照/源码包/补丁/二进制 SHA256、工具链、目标与 buildinfo。
 
 7) 书面要约（等效履行 GPL-3.0 §6）
    自本发行版本发布之日起三年内，可凭版本号索取上述提交对应的机器可读

@@ -105,7 +105,7 @@ jobs:
 
       # 引擎源码固定快照（617KB = 提交 1a208ac 原样导出）：外部分叉
       # wbi35772/opencode2api-win 已于 2026-11-25 再次 404，CI 不再联网 clone。
-      # 构建时解包快照 → 套 registration-proxies 补丁 → 交叉编译；
+      # 构建时校验快照 SHA256 → 解包快照 → 按显式顺序严格套补丁 → 跑引擎测试 → 交叉编译；
       # GPL 源码包由后面的步骤从同一棵（已打补丁的）树导出。
       # 运行期由管理器以独立子进程 + HTTP 使用（mere aggregation），产物名与
       # embed.rs / platform_name("opencode2api-win") 对齐。
@@ -119,8 +119,19 @@ jobs:
           mkdir -p engine-src bin
           src_tgz="third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz"
           [ -f "$src_tgz" ] || { echo "::error::missing vendored engine source: $src_tgz"; exit 1; }
+          expected_snapshot_sha="e675f4b68667dbc274984d7d70baf873b4cb44f42eb389c2ef933eb343fa362c"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual_snapshot_sha="$(sha256sum "$src_tgz" | cut -d' ' -f1)"
+          else
+            actual_snapshot_sha="$(shasum -a 256 "$src_tgz" | cut -d' ' -f1)"
+          fi
+          if [ "$actual_snapshot_sha" != "$expected_snapshot_sha" ]; then
+            echo "::error::engine snapshot sha256 mismatch: expected $expected_snapshot_sha, got $actual_snapshot_sha"
+            exit 1
+          fi
+          echo "snapshot sha256 verified: $actual_snapshot_sha"
           tar -xzf "$src_tgz" -C engine-src
-          # 本地补丁（按文件名顺序应用）：
+          # 本地补丁（显式有序清单；缺一个或出现未登记补丁都失败，不用通配符静默放过）：
           #   1) registration-proxies：warp.registration_proxies 注册轮换
           #   2) registrar-stats：healthz 暴露每个注册代理的成功/失败计数
           #   3) penalty-tuning：403 network anomaly 走短冷却 + 注册退避上限 5 分钟
@@ -128,21 +139,38 @@ jobs:
           #   5) anonymous-concurrency：匿名 lane 并发上限（信号量，排队不拒绝）
           #   6) fallback-last：direct/direct4/direct6 只作为最后手段
           #   7) request-limit：匿名槽位持有到整次模型调用结束（含流）
+          #   8) pool-lifecycle：节点池生命周期修复（见对应补丁）
           # 必须在仓库根用 --directory 打补丁：在 git 工作树内 cd 进 engine-src 再
           # git apply，git 会把补丁路径解释为「仓库根相对」，目标落在当前目录之外时
           # 静默跳过并返回 0（Skipped patch ...），最终编出未打补丁的二进制。
           patch_dir="third_party/opencode2api-win/patches"
+          expected_patches=(
+            "01-registration-proxies.patch"
+            "02-registrar-stats.patch"
+            "03-penalty-tuning.patch"
+            "04-direct-routes.patch"
+            "05-anonymous-concurrency.patch"
+            "06-fallback-last.patch"
+            "07-request-limit.patch"
+            "08-pool-lifecycle.patch"
+          )
           shopt -s nullglob
-          patches=("$patch_dir"/*.patch)
+          found_patches=("$patch_dir"/*.patch)
           shopt -u nullglob
-          if [ "${#patches[@]}" -eq 0 ]; then
-            echo "::error::no engine patches found under $patch_dir"
-            exit 1
-          fi
-          for p in "${patches[@]}"; do
-            echo "applying $(basename "$p")"
+          for p in "${found_patches[@]}"; do
+            name="$(basename "$p")"
+            case " ${expected_patches[*]} " in
+              *" $name "*) ;;
+              *) echo "::error::unregistered engine patch: $name"; exit 1 ;;
+            esac
+          done
+          for name in "${expected_patches[@]}"; do
+            p="$patch_dir/$name"
+            [ -f "$p" ] || { echo "::error::missing required engine patch: $p"; exit 1; }
+            echo "applying $name"
             git apply -p1 --directory=engine-src --check "$p"
             git apply -p1 --directory=engine-src "$p"
+            git apply -p1 --directory=engine-src --reverse --check "$p"
           done
           # 源码级断言：补丁没落到文件上就立刻失败，别等到 grep 二进制才发现。
           grep -q "RegistrationProxies" engine-src/internal/config/config.go || {
@@ -177,9 +205,22 @@ jobs:
             echo "::error::request-limit patch missing acquireAnonymousRequest"
             exit 1
           }
+          host_goos="$(go env GOOS)"
+          host_goarch="$(go env GOARCH)"
+          echo "=== engine go test (${host_goos}/${host_goarch}) ==="
+          ( cd engine-src && GOWORK=off GOTOOLCHAIN=local GOFLAGS= CGO_ENABLED=0 GOOS="$host_goos" GOARCH="$host_goarch" \
+              go test -count=1 ./... )
           echo "toolchain: $(go version)"
-          ( cd engine-src && CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
+          ( cd engine-src && GOWORK=off GOTOOLCHAIN=local GOFLAGS= CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
               go build -trimpath -ldflags "-s -w" -o ../bin/${{ matrix.engine_bin }} ./cmd/opencode2api )
+          buildinfo="$(go version -m "bin/${{ matrix.engine_bin }}")"
+          echo "$buildinfo"
+          for needle in "CGO_ENABLED=0" "GOOS=${{ matrix.goos }}" "GOARCH=${{ matrix.goarch }}"; do
+            case "$buildinfo" in
+              *"$needle"*) ;;
+              *) echo "::error::engine buildinfo lacks $needle"; exit 1 ;;
+            esac
+          done
           # 能力自检：产物里必须有 registration_proxies（Go 会把 struct tag 编进二进制），
           # 防止补丁静默失效后管理器又写出引擎不认的字段；registrars 是第二个补丁的
           # healthz 字段名，同样编进二进制。
@@ -252,35 +293,80 @@ jobs:
 
       # GPL-3.0 义务：随引擎二进制分发「与本次构建完全一致」的源码 + 提交号
       # （LICENSE / SOURCE.txt / README.md 已在仓库 third_party/ 里入库）。
-      # git archive 从 engine-src 导出 tar.gz（HEAD 已包含 registration-proxies
-      # 补丁提交）；COMMIT.txt 同时写上游提交与补丁后的提交，供核对。
+      # engine-src 是「快照解包 + 显式有序补丁」后的非 git 源码树；这里从同一棵
+      # 树导出 tar.gz，并把快照/源码包/补丁/工具链/二进制 sha 与 buildinfo 写入 COMMIT.txt。
       - name: Package GPL source (opencode2api-win)
         shell: bash
         run: |
           set -euo pipefail
+          sha256_file() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$1" | cut -d' ' -f1
+            else
+              shasum -a 256 "$1" | cut -d' ' -f1
+            fi
+          }
+          [ -d engine-src ] || { echo "::error::engine-src missing; build step did not produce patched source"; exit 1; }
           mkdir -p third_party/opencode2api-win
+          src_tgz="third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz"
+          expected_snapshot_sha="e675f4b68667dbc274984d7d70baf873b4cb44f42eb389c2ef933eb343fa362c"
+          actual_snapshot_sha="$(sha256_file "$src_tgz")"
+          if [ "$actual_snapshot_sha" != "$expected_snapshot_sha" ]; then
+            echo "::error::engine snapshot sha256 mismatch: expected $expected_snapshot_sha, got $actual_snapshot_sha"
+            exit 1
+          fi
           patch_dir="third_party/opencode2api-win/patches"
+          expected_patches=(
+            "01-registration-proxies.patch"
+            "02-registrar-stats.patch"
+            "03-penalty-tuning.patch"
+            "04-direct-routes.patch"
+            "05-anonymous-concurrency.patch"
+            "06-fallback-last.patch"
+            "07-request-limit.patch"
+            "08-pool-lifecycle.patch"
+          )
+          shopt -s nullglob
+          found_patches=("$patch_dir"/*.patch)
+          shopt -u nullglob
+          for p in "${found_patches[@]}"; do
+            name="$(basename "$p")"
+            case " ${expected_patches[*]} " in
+              *" $name "*) ;;
+              *) echo "::error::unregistered engine patch: $name"; exit 1 ;;
+            esac
+          done
           patch_lines=""
           summary_patches=""
-          shopt -s nullglob
-          for p in "$patch_dir"/*.patch; do
-            if command -v sha256sum >/dev/null 2>&1; then
-              sum="$(sha256sum "$p" | cut -d' ' -f1)"
-            else
-              sum="$(shasum -a 256 "$p" | cut -d' ' -f1)"
-            fi
-            patch_lines="${patch_lines}patch:    $(basename "$p") sha256=${sum}"$'\n'
-            summary_patches="${summary_patches}${summary_patches:+, }$(basename "$p")"
+          for name in "${expected_patches[@]}"; do
+            p="$patch_dir/$name"
+            [ -f "$p" ] || { echo "::error::missing required engine patch: $p"; exit 1; }
+            sum="$(sha256_file "$p")"
+            patch_lines="${patch_lines}patch:    ${name} sha256=${sum}"$'\n'
+            summary_patches="${summary_patches}${summary_patches:+, }${name}"
           done
-          shopt -u nullglob
           # 从「解包 + 全部补丁」后的同一棵树导出源码，保证与二进制一致（GPL-3.0）。
-          tar -czf third_party/opencode2api-win/opencode2api-win-source.tar.gz -C engine-src .
+          source_tgz="third_party/opencode2api-win/opencode2api-win-source.tar.gz"
+          tar -czf "$source_tgz" -C engine-src .
+          source_sum="$(sha256_file "$source_tgz")"
+          binary="bin/${{ matrix.engine_bin }}"
+          [ -f "$binary" ] || { echo "::error::missing built engine binary: $binary"; exit 1; }
+          binary_sum="$(sha256_file "$binary")"
+          buildinfo="$(go version -m "$binary")"
+          toolchain="$(go version)"
           {
             echo "upstream: 1a208acbda4346e9492a6ad5266a46b70b21642f (v1.5.1-win.1)"
-            echo "source:   third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz"
+            echo "snapshot: $src_tgz sha256=$actual_snapshot_sha"
+            echo "source_archive: $source_tgz sha256=$source_sum"
             printf "%s" "$patch_lines"
+            echo "tests:    (cd engine-src && GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=0 go test -count=1 ./...) passed on host"
+            echo "toolchain: $toolchain"
+            echo "target:   GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 GOWORK=off GOTOOLCHAIN=local"
+            echo "binary:   $binary sha256=$binary_sum"
+            echo "buildinfo:"
+            printf "%s\n" "$buildinfo" | sed 's/^/  /'
           } > third_party/opencode2api-win/COMMIT.txt
-          echo "engine source: 1a208ac + ${summary_patches}" >> "$GITHUB_STEP_SUMMARY"
+          echo "engine source: 1a208ac + ${summary_patches} (source sha256=${source_sum})" >> "$GITHUB_STEP_SUMMARY"
           ls -lh third_party/opencode2api-win/
 
       # tauri.conf 的 resources 引用 WebView2Loader.dll 仅 Windows 需要；

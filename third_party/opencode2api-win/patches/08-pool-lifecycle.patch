@@ -1,0 +1,769 @@
+diff --git a/internal/gateway/health.go b/internal/gateway/health.go
+index cab8948..d5d9ed1 100644
+--- a/internal/gateway/health.go
++++ b/internal/gateway/health.go
+@@ -60,6 +60,12 @@ type healthWarp struct {
+ 	Active  int    `json:"active"`
+ 	Standby int    `json:"standby"`
+ 	Cooling int    `json:"cooling"`
++	// State is an additive lifecycle detail; Status keeps its historical
++	// ready/unavailable contract for existing readiness consumers.
++	State               string `json:"state,omitempty"`
++	Refilling           bool   `json:"refilling,omitempty"`
++	PendingReplacements int    `json:"pending_replacements,omitempty"`
++	RefillPaused        bool   `json:"refill_paused,omitempty"`
+ 	// Registrars attributes registrations to warp.registration_proxies entries
+ 	// so the manager can show per-node success/failure.
+ 	Registrars []warp.RegistrarStat `json:"registrars,omitempty"`
+@@ -88,17 +94,29 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
+ 		snapshot := g.warp.Snapshot()
+ 		warpActive = snapshot.Active
+ 		warpStatus = &healthWarp{
+-			Status:     "unavailable",
+-			Stack:      snapshot.Stack,
+-			Size:       snapshot.Size,
+-			Preload:    snapshot.Preload,
+-			Active:     snapshot.Active,
+-			Standby:    snapshot.Standby,
+-			Cooling:    snapshot.Cooling,
+-			Registrars: snapshot.Registrars,
++			Status:              "unavailable",
++			Stack:               snapshot.Stack,
++			Size:                snapshot.Size,
++			Preload:             snapshot.Preload,
++			Active:              snapshot.Active,
++			Standby:             snapshot.Standby,
++			Cooling:             snapshot.Cooling,
++			State:               "unavailable",
++			Refilling:           snapshot.Refilling,
++			PendingReplacements: snapshot.PendingReplacements,
++			RefillPaused:        snapshot.RefillPaused,
++			Registrars:          snapshot.Registrars,
+ 		}
+ 		if snapshot.Active > 0 {
+ 			warpStatus.Status = "ready"
++			warpStatus.State = "ready"
++			if snapshot.PendingReplacements > 0 || snapshot.Refilling || snapshot.RefillPaused || (snapshot.Preload > 0 && snapshot.Active < snapshot.Preload) {
++				warpStatus.State = "recovering"
++			} else if snapshot.Cooling > 0 {
++				warpStatus.State = "cooling"
++			}
++		} else if snapshot.PendingReplacements > 0 || snapshot.Refilling || snapshot.RefillPaused {
++			warpStatus.State = "recovering"
+ 		}
+ 	}
+ 
+diff --git a/internal/warp/lifecycle_test.go b/internal/warp/lifecycle_test.go
+new file mode 100644
+index 0000000..611bfee
+--- /dev/null
++++ b/internal/warp/lifecycle_test.go
+@@ -0,0 +1,227 @@
++package warp
++
++import (
++	"context"
++	"net/netip"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func lifecyclePool(ctx context.Context, cancel context.CancelFunc, size, preload int, create func(context.Context) (*exit, error)) *Pool {
++	return &Pool{
++		ctx:      ctx,
++		cancel:   cancel,
++		size:     size,
++		preload:  preload,
++		stack:    StackIPv6,
++		newExit:  create,
++		reserved: make(map[string]bool),
++		affinity: make(map[string]*exit),
++		cooling:  make(map[string]time.Time),
++		changed:  make(chan struct{}),
++	}
++}
++
++func TestReplacementFailureHonorsRetryAfter(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	var calls atomic.Int32
++	old := testExit()
++	old.id = "old"
++	pool := lifecyclePool(ctx, cancel, 2, 2, func(context.Context) (*exit, error) {
++		calls.Add(1)
++		return nil, &registrationPausedError{retryAfter: 30 * time.Second, reason: "test rate limit"}
++	})
++	// penalize() removes the exit from active and marks its penalty before it
++	// queues a replacement; mirror that so a quota exit cannot be restored when
++	// the replacement registration is paused.
++	old.markPenalized(penaltyQuota)
++	pool.pending = []pendingReplacement{{old: old, reason: "HTTP 429"}}
++
++	pool.refill()
++	if got := calls.Load(); got != 1 {
++		t.Fatalf("create calls = %d, want 1", got)
++	}
++	pool.mu.Lock()
++	paused := pool.refillPaused
++	pending := len(pool.pending)
++	active := len(pool.active)
++	pool.mu.Unlock()
++	if active != 0 {
++		t.Fatalf("quota-penalized exit restored: active=%d", active)
++	}
++	if pending != 0 {
++		t.Fatalf("replacement still pending after attempt: %d", pending)
++	}
++	if until := time.Until(paused); until < 25*time.Second {
++		t.Fatalf("refill pause = %s, want Retry-After window", until)
++	}
++	if !old.retired {
++		t.Fatal("quota-penalized exit was not retired")
++	}
++	// A trigger while paused must not register again early.
++	pool.refill()
++	if got := calls.Load(); got != 1 {
++		t.Fatalf("paused refill made another create call: %d", got)
++	}
++	snapshot := pool.Snapshot()
++	if snapshot.PendingReplacements != 0 || !snapshot.RefillPaused {
++		t.Fatalf("snapshot = pending:%d paused:%v", snapshot.PendingReplacements, snapshot.RefillPaused)
++	}
++	pool.Close()
++}
++
++func TestRefillDuplicateBackoff(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	var calls atomic.Int32
++	pool := lifecyclePool(ctx, cancel, 2, 2, func(context.Context) (*exit, error) {
++		calls.Add(1)
++		return nil, errDuplicateEgress
++	})
++	var delays [3]time.Duration
++	for i := range delays {
++		pool.mu.Lock()
++		pool.refillPaused = time.Time{}
++		pool.mu.Unlock()
++		pool.refill()
++		pool.mu.Lock()
++		delays[i] = time.Until(pool.refillPaused)
++		pool.mu.Unlock()
++	}
++	if got := calls.Load(); got != 3 {
++		t.Fatalf("create calls = %d, want 3", got)
++	}
++	if delays[0] < 4*time.Second || delays[0] > 6*time.Second {
++		t.Fatalf("first duplicate delay = %s, want ~5s", delays[0])
++	}
++	if delays[2] < 14*time.Second {
++		t.Fatalf("third duplicate delay = %s, want >=15s backoff", delays[2])
++	}
++	pool.mu.Lock()
++	failures := pool.refillFailures
++	pool.mu.Unlock()
++	if failures != 3 {
++		t.Fatalf("refillFailures = %d, want 3", failures)
++	}
++	pool.Close()
++}
++
++func TestPendingSurplusRetiredWithoutRegistration(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	var calls atomic.Int32
++	a := testExit()
++	a.id = "a"
++	a.egress = netip.MustParseAddr("2606:4700:4700::1")
++	b := testExit()
++	b.id = "b"
++	b.egress = netip.MustParseAddr("2606:4700:4700::2")
++	surplus := testExit()
++	surplus.id = "surplus"
++	surplus.egress = netip.MustParseAddr("2606:4700:4700::3")
++	pool := lifecyclePool(ctx, cancel, 2, 0, func(context.Context) (*exit, error) {
++		calls.Add(1)
++		return nil, errDuplicateEgress
++	})
++	pool.active = []*exit{a, b}
++	pool.pending = []pendingReplacement{{old: surplus, reason: "HTTP 429"}}
++
++	pool.refill()
++	if got := calls.Load(); got != 0 {
++		t.Fatalf("surplus replacement registered %d time(s)", got)
++	}
++	if !surplus.retired {
++		t.Fatal("surplus pending exit was not retired")
++	}
++	pool.mu.Lock()
++	active := len(pool.active)
++	pending := len(pool.pending)
++	pool.mu.Unlock()
++	if active != 2 || pending != 0 {
++		t.Fatalf("pool state active=%d pending=%d, want 2/0", active, pending)
++	}
++	pool.Close()
++}
++
++func TestCloseRetiresPendingReplacements(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	old := testExit()
++	old.id = "pending-close"
++	pool := lifecyclePool(ctx, cancel, 2, 2, func(context.Context) (*exit, error) {
++		t.Fatal("create called after Close")
++		return nil, ErrClosed
++	})
++	pool.pending = []pendingReplacement{{old: old, reason: "HTTP 429"}}
++	pool.Close()
++	if !old.retired {
++		t.Fatal("Close did not retire a pending replacement's old exit")
++	}
++	if snapshot := pool.Snapshot(); snapshot.PendingReplacements != 0 || snapshot.Active != 0 {
++		t.Fatalf("snapshot after Close = active:%d pending:%d", snapshot.Active, snapshot.PendingReplacements)
++	}
++	pool.startRefill()
++}
++
++func TestPenalizeQueuesReplacementAndHonorsPause(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	created := make(chan struct{}, 4)
++	old := testExit()
++	old.id = "penalized"
++	pool := lifecyclePool(ctx, cancel, 2, 2, func(context.Context) (*exit, error) {
++		created <- struct{}{}
++		return nil, &registrationPausedError{retryAfter: 2 * time.Minute, reason: "test 429"}
++	})
++	pool.active = []*exit{old}
++	pool.penalize(old, "HTTP 429", 0, penaltyQuota)
++	select {
++	case <-created:
++	case <-time.After(2 * time.Second):
++		t.Fatal("replacement was not attempted")
++	}
++	select {
++	case <-created:
++		t.Fatal("replacement retried immediately despite Retry-After pause")
++	case <-time.After(150 * time.Millisecond):
++	}
++	pool.mu.Lock()
++	paused := pool.refillPaused
++	pool.mu.Unlock()
++	if time.Until(paused) < time.Minute {
++		t.Fatalf("replacement did not honor Retry-After pause: %s", time.Until(paused))
++	}
++	pool.Close()
++}
++
++func TestPickRegistrarSkipsBlocked(t *testing.T) {
++	blocked := &registrar{proxy: "blocked"}
++	blocked.pause(2 * time.Minute)
++	free := &registrar{proxy: "free"}
++	var pick atomic.Uint64
++	for i := 0; i < 4; i++ {
++		if got := pickRegistrar([]*registrar{blocked, free}, &pick); got != free {
++			t.Fatalf("pick %d chose %q instead of the unblocked registrar", i, got.proxy)
++		}
++	}
++	earlier := &registrar{proxy: "earlier"}
++	earlier.pause(20 * time.Second)
++	for i := 0; i < 2; i++ {
++		if got := pickRegistrar([]*registrar{blocked, earlier}, &pick); got != earlier {
++			t.Fatalf("all-blocked pick %d chose %q, want earliest release", i, got.proxy)
++		}
++	}
++}
++
++func TestSnapshotLifecycleFields(t *testing.T) {
++	first := testExit()
++	first.id = "snap"
++	pool := testPool("", first)
++	pool.mu.Lock()
++	pool.refilling = true
++	pool.refillPaused = time.Now().Add(time.Minute)
++	pool.pending = []pendingReplacement{{old: testExit(), reason: "HTTP 429"}}
++	pool.mu.Unlock()
++	snapshot := pool.Snapshot()
++	if !snapshot.Refilling || !snapshot.RefillPaused || snapshot.PendingReplacements != 1 {
++		t.Fatalf("snapshot lifecycle fields = refilling:%v paused:%v pending:%d",
++			snapshot.Refilling, snapshot.RefillPaused, snapshot.PendingReplacements)
++	}
++}
+diff --git a/internal/warp/penalty_test.go b/internal/warp/penalty_test.go
+index 2d7694d..d498e25 100644
+--- a/internal/warp/penalty_test.go
++++ b/internal/warp/penalty_test.go
+@@ -95,7 +95,7 @@ func TestClassifyPenalty(t *testing.T) {
+ 		{429, `{"error":{"type":"insufficient_quota"}}`, penaltyQuota},
+ 		{429, `{"error":{"type":"rate_limit_error"}}`, penaltyRateLimit},
+ 		{429, ``, penaltyQuota},
+-		{403, `network anomaly`, penaltyQuota},
++		{403, `network anomaly`, penaltyRateLimit},
+ 		{429, `free usage limit reached`, penaltyQuota},
+ 	}
+ 	for _, test := range cases {
+diff --git a/internal/warp/pool.go b/internal/warp/pool.go
+index 7149782..1ae7c8b 100644
+--- a/internal/warp/pool.go
++++ b/internal/warp/pool.go
+@@ -203,9 +203,14 @@ type Pool struct {
+ 	// refillPaused keeps every refill trigger quiet until it expires.
+ 	refillFailures int
+ 	refillPaused   time.Time
+-	wait           sync.WaitGroup
+-	createMu       sync.Mutex
+-	stateMu        sync.Mutex
++	// pending holds exits already removed from the active ring whose
++	// replacement or restoration is still owed. Replacements are processed by
++	// the same single-flight path as preload refills so registration backoff
++	// and Retry-After pacing cover both.
++	pending  []pendingReplacement
++	wait     sync.WaitGroup
++	createMu sync.Mutex
++	stateMu  sync.Mutex
+ }
+ 
+ type Lease struct {
+@@ -214,6 +219,11 @@ type Lease struct {
+ 	once sync.Once
+ }
+ 
++type pendingReplacement struct {
++	old    *exit
++	reason string
++}
++
+ // Snapshot is a point-in-time view of a pool for health and admin reporting.
+ type Snapshot struct {
+ 	Stack string
+@@ -228,7 +238,12 @@ type Snapshot struct {
+ 	Active  int
+ 	Standby int
+ 	Cooling int
+-	Egress  []string
++	// Refilling and PendingReplacements expose background lifecycle work so
++	// health can tell a ready pool from one recovering capacity.
++	Refilling           bool
++	PendingReplacements int
++	RefillPaused        bool
++	Egress              []string
+ 	// Registrars mirrors warp.registration_proxies: index i is the i-th proxy,
+ 	// with cumulative registration outcomes.
+ 	Registrars []RegistrarStat
+@@ -316,10 +331,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
+ 	// nextRegistrar rotates the registration exit: a new source address makes
+ 	// Cloudflare hand out a different /64 instead of the same duplicate block.
+ 	nextRegistrar := func() *registrar {
+-		if len(registrars) == 1 {
+-			return registrars[0]
+-		}
+-		return registrars[int(registrarPick.Add(1)-1)%len(registrars)]
++		return pickRegistrar(registrars, &registrarPick)
+ 	}
+ 	var relay *socks5Proxy
+ 	var guard *relayGuard
+@@ -483,6 +495,33 @@ func newPool(ctx context.Context, log logger, size int, statePath string, create
+ 	return p, nil
+ }
+ 
++// pickRegistrar advances the registration rotation and prefers a registrar
++// whose Cloudflare pause window has already ended. When every registrar is
++// paused it returns the one with the earliest release so the caller can wait
++// the shortest advertised window instead of sampling a longer block.
++func pickRegistrar(registrars []*registrar, pick *atomic.Uint64) *registrar {
++	if len(registrars) == 0 {
++		return nil
++	}
++	if len(registrars) == 1 {
++		return registrars[0]
++	}
++	start := int(pick.Add(1)-1) % len(registrars)
++	var earliest *registrar
++	var earliestWait time.Duration
++	for offset := 0; offset < len(registrars); offset++ {
++		candidate := registrars[(start+offset)%len(registrars)]
++		wait := candidate.blocked()
++		if wait <= 0 {
++			return candidate
++		}
++		if earliest == nil || wait < earliestWait {
++			earliest, earliestWait = candidate, wait
++		}
++	}
++	return earliest
++}
++
+ // preloadFor returns how many exits to register eagerly: the whole pool, capped
+ // at maxPreload. A larger ceiling still grows on demand.
+ func preloadFor(size int) int {
+@@ -740,7 +779,7 @@ func (p *Pool) PenalizeEgress(key string, status int, body []byte, retryAfter ti
+ 	if bad == nil {
+ 		return false
+ 	}
+-	p.penalize(bad, "429 survived session rotation", retryAfter, classifyPenalty(status, body))
++	p.penalize(bad, fmt.Sprintf("HTTP %d survived session rotation", status), retryAfter, classifyPenalty(status, body))
+ 	return true
+ }
+ 
+@@ -833,6 +872,9 @@ func (p *Pool) Snapshot() Snapshot {
+ 	// Cooled subnets are swept lazily; counting the stored map would keep
+ 	// reporting blocks whose cooldown has already run out.
+ 	now := time.Now()
++	snapshot.Refilling = p.refilling
++	snapshot.PendingReplacements = len(p.pending)
++	snapshot.RefillPaused = now.Before(p.refillPaused)
+ 	for _, until := range p.cooling {
+ 		if until.After(now) {
+ 			snapshot.Cooling++
+@@ -914,20 +956,15 @@ func (p *Pool) penalize(bad *exit, reason string, retryAfter time.Duration, kind
+ 	if p.next >= len(p.active) {
+ 		p.next = 0
+ 	}
++	p.pending = append(p.pending, pendingReplacement{old: bad, reason: reason})
+ 	p.notifyLocked()
+-	p.wait.Add(1)
+ 	p.mu.Unlock()
+ 	p.saveCooling()
+ 
+ 	if p.logger != nil {
+ 		p.logger.Warnf("Rotating OpenCode WARP egress %s (%s), cooling %s", bad.id, reason, cooldown.Round(time.Second))
+ 	}
+-	// Re-register immediately: the retired exit is replaced in the background
+-	// and the retry draws whichever active exit is ready first.
+-	go func() {
+-		defer p.wait.Done()
+-		p.replace(bad, reason)
+-	}()
++	p.startRefill()
+ }
+ 
+ // coolingState is the on-disk form of the pool's penalty memory. Only rejected
+@@ -1016,81 +1053,30 @@ func (p *Pool) saveCooling() {
+ 	}
+ }
+ 
+-func (p *Pool) replace(old *exit, reason string) {
+-	replacement, err := p.createExit(p.ctx)
++func (p *Pool) refill() {
+ 	p.mu.Lock()
+-	if p.closed {
++	if p.closed || p.refilling || time.Now().Before(p.refillPaused) || !p.needsWorkLocked() {
+ 		p.mu.Unlock()
+-		if replacement != nil {
+-			p.releaseReservation(replacement)
+-			replacement.close()
+-		}
+-		old.retire()
+ 		return
+ 	}
+-	if err != nil {
+-		kind := old.penaltyKind()
+-		restorable := kind == penaltyTransport || kind == penaltyNone
+-		restored := len(p.active) == 0 && restorable
+-		if restored {
+-			old.clearPenalty()
+-			if key := old.egressKey(); key != "" {
+-				p.reserved[key] = true
+-				delete(p.cooling, key)
+-			}
+-			p.active = append(p.active, old)
+-			p.notifyLocked()
+-		}
+-		p.mu.Unlock()
+-		p.saveCooling()
+-		if !restored {
+-			old.retire()
+-		}
+-		if !restorable && p.logger != nil {
+-			p.logger.Warnf("OpenCode WARP egress %s stays out of rotation (%s); waiting for a fresh /64", old.id, reason)
++	var old *exit
++	var reason string
++	oldID := ""
++	if len(p.pending) > 0 {
++		pending := p.pending[0]
++		p.pending = p.pending[1:]
++		old, reason = pending.old, pending.reason
++		if old != nil {
++			oldID = old.id
+ 		}
+-		if p.logger != nil {
+-			if pause := registrationPause(err); pause > 0 {
+-				p.logger.Infof("OpenCode WARP replacement paused for %s", pause.Round(time.Second))
+-			} else {
+-				p.logger.Errorf("Cannot replace OpenCode WARP egress %s: %v", old.id, err)
++		if !p.replacementNeededLocked() {
++			p.mu.Unlock()
++			if old != nil {
++				old.retire()
+ 			}
++			p.startRefill()
++			return
+ 		}
+-		p.startRefill()
+-		return
+-	}
+-	if p.activeIndexLocked(old) >= 0 {
+-		p.mu.Unlock()
+-		p.releaseReservation(replacement)
+-		replacement.close()
+-		old.retire()
+-		return
+-	}
+-	placed := false
+-	if len(p.active) < p.size {
+-		p.active = append(p.active, replacement)
+-		placed = true
+-	}
+-	p.notifyLocked()
+-	p.mu.Unlock()
+-	if !placed {
+-		p.releaseReservation(replacement)
+-		replacement.close()
+-		old.retire()
+-		return
+-	}
+-	if p.logger != nil {
+-		p.logger.Infof("OpenCode WARP egress %s replaced by %s at %s (%s), active=%d", old.id, replacement.id, replacement.egress, reason, len(p.active))
+-	}
+-	old.retire()
+-	p.startRefill()
+-}
+-
+-func (p *Pool) refill() {
+-	p.mu.Lock()
+-	if p.closed || p.refilling || time.Now().Before(p.refillPaused) || !p.needsRefillLocked() {
+-		p.mu.Unlock()
+-		return
+ 	}
+ 	p.refilling = true
+ 	p.mu.Unlock()
+@@ -1108,7 +1094,35 @@ func (p *Pool) refill() {
+ 		p.refillFailures = 0
+ 		p.refillPaused = time.Time{}
+ 	}
+-	if placed || p.closed {
++	restored := false
++	delay := time.Duration(0)
++	retry := false
++	failures := 0
++	if err != nil && !p.closed && p.ctx.Err() == nil {
++		if old != nil {
++			kind := old.penaltyKind()
++			restorable := kind == penaltyTransport || kind == penaltyNone
++			if len(p.active) == 0 && restorable {
++				old.clearPenalty()
++				if key := old.egressKey(); key != "" {
++					p.reserved[key] = true
++					delete(p.cooling, key)
++				}
++				p.active = append(p.active, old)
++				old = nil
++				restored = true
++				placed = true
++			}
++		}
++		delay, failures = p.noteRefillFailureLocked(err)
++		retry = p.needsWorkLocked()
++		if retry {
++			if until := time.Now().Add(delay); until.After(p.refillPaused) {
++				p.refillPaused = until
++			}
++		}
++	}
++	if placed || restored || p.closed {
+ 		p.notifyLocked()
+ 	}
+ 	p.mu.Unlock()
+@@ -1117,75 +1131,93 @@ func (p *Pool) refill() {
+ 		p.releaseReservation(replacement)
+ 		replacement.close()
+ 	}
+-	if err != nil && p.ctx.Err() == nil {
+-		delay := refillRetryDelay
+-		if pause := registrationPause(err); pause > 0 {
+-			// Cloudflare's rate limit is the pacing: wait out the window it
+-			// asked for instead of retrying into the same answer.
+-			delay = pause
+-			if delay < refillRetryDelay {
+-				delay = refillRetryDelay
+-			}
+-			if delay > maxRateLimitPause {
+-				delay = maxRateLimitPause
+-			}
+-			if p.logger != nil {
++	if old != nil {
++		old.retire()
++	}
++	if err != nil && !p.closed && p.ctx.Err() == nil {
++		if oldID != "" && !restored && p.logger != nil {
++			p.logger.Warnf("OpenCode WARP egress %s stays out of rotation (%s); waiting for a fresh /64", oldID, reason)
++		}
++		if p.logger != nil {
++			switch {
++			case registrationPause(err) > 0:
+ 				p.logger.Infof("OpenCode WARP registration paused for %s", delay.Round(time.Second))
+-			}
+-		} else if errors.Is(err, errDuplicateEgress) {
+-			p.mu.Lock()
+-			p.refillFailures++
+-			failures := p.refillFailures
+-			p.mu.Unlock()
+-			if failures >= refillFailureThreshold {
+-				// The egress supply is smaller than the target. Back off
+-				// exponentially so a saturated colo is not registered into
+-				// forever.
+-				shift := failures - refillFailureThreshold
+-				if shift > 3 {
+-					shift = 3
+-				}
+-				delay = refillBackoffBase << shift
+-				if delay > refillBackoffMax {
+-					delay = refillBackoffMax
+-				}
+-				if p.logger != nil {
++			case errors.Is(err, errDuplicateEgress):
++				if failures >= refillFailureThreshold {
+ 					p.logger.Infof("OpenCode WARP preload paused for %s after %d duplicate egresses", delay.Round(time.Second), failures)
++				} else {
++					p.logger.Warnf("Cannot pre-register OpenCode WARP egress: %v", err)
+ 				}
+-			}
+-		} else if pause := relayUnavailablePause(err); pause > 0 {
+-			// The shared relay circuit is open: do not register through it.
+-			// Pace the next attempt to the cooldown so refill stays quiet.
+-			delay = pause
+-			if delay < refillRetryDelay {
+-				delay = refillRetryDelay
+-			}
+-			if delay > maxRateLimitPause {
+-				delay = maxRateLimitPause
+-			}
+-			if p.logger != nil {
++			case relayUnavailablePause(err) > 0:
+ 				p.logger.Infof("OpenCode WARP relay unavailable; next registration in %s", delay.Round(time.Second))
++			default:
++				p.logger.Warnf("Cannot pre-register OpenCode WARP egress: %v", err)
+ 			}
+-		} else if p.logger != nil {
+-			p.logger.Warnf("Cannot pre-register OpenCode WARP egress: %v", err)
+ 		}
+-		p.mu.Lock()
+-		if paused := time.Now().Add(delay); paused.After(p.refillPaused) {
+-			p.refillPaused = paused
++		if retry {
++			p.after(delay, p.retryRefill)
+ 		}
+-		p.mu.Unlock()
+-		p.after(delay, p.retryRefill)
+ 		return
+ 	}
++	if placed && oldID != "" && p.logger != nil {
++		p.logger.Infof("OpenCode WARP egress %s replaced at active=%d (%s)", oldID, len(p.active), reason)
++	}
+ 	p.startRefill()
+ }
+ 
++// noteRefillFailureLocked updates the shared failure counters under p.mu and
++// returns how long the next registration must wait. Registration pauses from
++// Cloudflare (Retry-After) and duplicate-egress backoff both apply to preload
++// refills and to request-triggered replacements.
++func (p *Pool) noteRefillFailureLocked(err error) (time.Duration, int) {
++	delay := refillRetryDelay
++	if pause := registrationPause(err); pause > 0 {
++		delay = pause
++		if delay < refillRetryDelay {
++			delay = refillRetryDelay
++		}
++		if delay > maxRateLimitPause {
++			delay = maxRateLimitPause
++		}
++		return delay, p.refillFailures
++	}
++	if errors.Is(err, errDuplicateEgress) {
++		p.refillFailures++
++		failures := p.refillFailures
++		if failures >= refillFailureThreshold {
++			shift := failures - refillFailureThreshold
++			if shift > 3 {
++				shift = 3
++			}
++			delay = refillBackoffBase << shift
++			if delay > refillBackoffMax {
++				delay = refillBackoffMax
++			}
++		}
++		return delay, failures
++	}
++	if pause := relayUnavailablePause(err); pause > 0 {
++		delay = pause
++		if delay < refillRetryDelay {
++			delay = refillRetryDelay
++		}
++		if delay > maxRateLimitPause {
++			delay = maxRateLimitPause
++		}
++	}
++	return delay, p.refillFailures
++}
++
+ // retryRefill is the timer half of a failed refill: it clears the pause that
+ // kept ordinary triggers quiet and asks for another attempt. Going through
+ // startRefill (rather than calling refill directly) keeps the single-flight
+ // guard.
+ func (p *Pool) retryRefill() {
+ 	p.mu.Lock()
++	if p.closed {
++		p.mu.Unlock()
++		return
++	}
+ 	p.refillPaused = time.Time{}
+ 	p.mu.Unlock()
+ 	p.startRefill()
+@@ -1193,7 +1225,7 @@ func (p *Pool) retryRefill() {
+ 
+ func (p *Pool) startRefill() {
+ 	p.mu.Lock()
+-	if p.closed || p.refilling || time.Now().Before(p.refillPaused) || !p.needsRefillLocked() {
++	if p.closed || p.refilling || time.Now().Before(p.refillPaused) || !p.needsWorkLocked() {
+ 		p.mu.Unlock()
+ 		return
+ 	}
+@@ -1400,6 +1432,20 @@ func (p *Pool) needsRefillLocked() bool {
+ 	return len(p.active) < p.desiredLocked()
+ }
+ 
++func (p *Pool) needsWorkLocked() bool {
++	return len(p.pending) > 0 || p.needsRefillLocked()
++}
++
++// replacementNeededLocked reports whether a queued penalized exit still needs a
++// fresh registration. A surplus exit above demand is simply retired instead of
++// minting an unnecessary device.
++func (p *Pool) replacementNeededLocked() bool {
++	if p.size > 0 && len(p.active) >= p.size {
++		return false
++	}
++	return len(p.active) < p.desiredLocked() || len(p.active) == 0
++}
++
+ func (p *Pool) Close() {
+ 	p.mu.Lock()
+ 	if p.closed {
+@@ -1409,6 +1455,8 @@ func (p *Pool) Close() {
+ 	p.closed = true
+ 	active := p.active
+ 	p.active = nil
++	pending := p.pending
++	p.pending = nil
+ 	p.notifyLocked()
+ 	p.mu.Unlock()
+ 
+@@ -1417,6 +1465,11 @@ func (p *Pool) Close() {
+ 		p.releaseReservation(item)
+ 		item.retire()
+ 	}
++	for _, item := range pending {
++		if item.old != nil {
++			item.old.retire()
++		}
++	}
+ 	p.wait.Wait()
+ }
+ 

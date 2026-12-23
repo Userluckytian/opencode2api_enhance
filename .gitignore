@@ -126,3 +126,6 @@ web-server.exe
 
 # Rust/Tauri 构建产物（体积大，可随时重新构建）
 src-tauri/target*/
+
+# 免费层引擎源码快照的本地解包工作树（由脚本/构建生成，不入库）
+third_party/opencode2api-win/worktree/
