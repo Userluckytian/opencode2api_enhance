@@ -60,6 +60,18 @@ type FreeTierEngineStatus struct {
 	WarpStandby       int `json:"warp_standby"`
 	WarpActive        int `json:"warp_active"`
 	WarpCooling       int `json:"warp_cooling"`
+	// 出口池生命周期细分状态（08 补丁起引擎在 /healthz.warp 暴露；旧引擎为
+	// 空/零值，面板据此退回原有的粗粒度显示，不能把「字段缺失」当成异常）。
+	// WarpState 是 ready/recovering/cooling/unavailable 的池级状态，与
+	// WarpStatus（历史 ready/unavailable 就绪门禁契约）并存，互不替代。
+	WarpState        string `json:"warp_state,omitempty"`
+	WarpRefilling    bool   `json:"warp_refilling,omitempty"`
+	WarpPendingRepl  int    `json:"warp_pending_replacements,omitempty"`
+	WarpRefillPaused bool   `json:"warp_refill_paused,omitempty"`
+	// EgressMode 当前出口模式："warp"（已 Clash 接管）| "direct"（直连起步）。
+	// 面板据此渲染通道 chip；直连模式下 DirectEgressIP 是本机公网出口 IP。
+	EgressMode     string `json:"egress_mode,omitempty"`
+	DirectEgressIP string `json:"direct_egress_ip,omitempty"`
 	// Restarting 管理器正在重启引擎（stop→start→等待健康）。它不是进程状态，
 	// 而是「这次重启还没收尾」的标记：面板据此禁用重启按钮，避免用户连点，
 	// 也让节点池「应用」触发的重启和工具栏按钮共用同一个状态源。
@@ -298,6 +310,15 @@ func (m *Manager) buildEngineConfigBytes() ([]byte, error) {
 	if len(registrationProxies) > 0 && !m.engineSupportsRegistrationProxies() {
 		registrationProxies = nil
 	}
+	// 直连起步（三态阶梯的起点）：未完成 Clash 接管（或用户手动关 WARP）时，
+	// 强制 warp.enabled=false 且 proxies=["direct"] —— 忽略用户配的出口代理列表，
+	// 匿名流量直接用本机 IP。这样引擎起来快（无 90s 首注册等待）、开箱即用；
+	// Clash 接管后本判定变 true，warp/registration_proxies/中继随之生效。
+	warpOn := warpModeOn(cfg)
+	if !warpOn {
+		proxies = []string{"direct"}
+		registrationProxies = nil
+	}
 
 	ec := engineConfig{
 		Listen:     fmt.Sprintf("127.0.0.1:%d", port),
@@ -325,13 +346,14 @@ func (m *Manager) buildEngineConfigBytes() ([]byte, error) {
 		// 继续 429」——那是引擎更早版本的行为，在当前上游 9964407 已不成立。）
 		Anonymous: engineAnonymousEnabled(cfg),
 		Warp: engineWarpConfig{
-			Enabled:             engineWarpEnabled(cfg),
+			Enabled:             warpOn,
 			PoolSize:            poolSize,
 			Stack:               engineWarpStack(cfg),
 			SourceIPv6:          cfg.EngineWarpSourceIPv6,
 			RegistrationProxies: registrationProxies,
-			// 手动中继 vs 节点池中继的优先级见 effectiveSocksUDP。
-			SocksUDP: effectiveSocksUDP(cfg, m.nodePoolOn(cfg)),
+			// 手动中继 vs 节点池中继的优先级见 effectiveSocksUDP；
+			// 直连起步时中继无意义（没有 WARP 隧道），必须为空。
+			SocksUDP: warpOnIf(warpOn, effectiveSocksUDP(cfg, m.nodePoolOn(cfg))),
 		},
 		Proxies:   proxies,
 		ProxyFile: "",
@@ -470,16 +492,20 @@ func (m *Manager) StartFreeTierEngine(runner Runner) error {
 		slog.Warn("write engine applied marker failed", "error", err)
 	}
 
-	// WARP 开启时引擎会先完成首次出口注册再监听端口（上游最长 90s），
+	// WARP 生效时引擎会先完成首次出口注册再监听端口（上游最长 90s），
 	// 因此等待窗口要覆盖这段：否则会误判「启动超时」并把状态打成 failed。
+	// 判定用 warpModeOn（接管且未手动关），不是单独的 engineWarpEnabled：
+	// 直连起步模式下 engineWarpEnabled 默认仍为 true，但写出的配置 warp.enabled
+	// =false、无首注册等待，必须走 20s 快窗口，否则直连启动会被误判 slow。
+	warpActive := warpModeOn(m.loadConfig())
 	waitTimeout := 20 * time.Second
-	if engineWarpEnabled(m.loadConfig()) {
+	if warpActive {
 		waitTimeout = 95 * time.Second
 	}
 	if err := waitForPort(port, waitTimeout); err != nil {
 		// 仍在启动（WARP 注册未完成）：保持 starting，让面板/看门狗继续观察，
 		// 不返回错误——引擎稍后会自行监听。
-		if engineWarpEnabled(m.loadConfig()) {
+		if warpActive {
 			setState("starting", "等待 WARP 首次出口注册", -1)
 			return nil
 		}
@@ -566,6 +592,15 @@ func (m *Manager) WatchdogFreeTierEngine(runner Runner) {
 		if !engineEnabled(cfg) {
 			continue
 		}
+		// 尊重用户在面板上的显式停止：state=stopped 时不自动拉起
+		// （直连起步模式下引擎常态运行，这条守卫避免「停止」按钮被看门狗架空）。
+		eng := m.FreeTierEngine()
+		eng.mu.Lock()
+		userStopped := eng.state == "stopped"
+		eng.mu.Unlock()
+		if userStopped {
+			continue
+		}
 		port := m.managerGatewayPort()
 		if !probePort(port, 2*time.Second) {
 			_ = m.RestartFreeTierEngine(runner)
@@ -605,6 +640,10 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 		WarpHistory:       m.WarpHistory(),
 		Restarting:        restarting,
 		WarpFallback:      m.WarpFallbackStatusOf(),
+		EgressMode:        egressMode(cfg),
+	}
+	if !warpModeOn(cfg) {
+		st.DirectEgressIP = m.directEgressForStatus()
 	}
 	if restarting && !restartAt.IsZero() {
 		st.RestartStartedAt = restartAt.Format(time.RFC3339)
@@ -634,14 +673,18 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 			Exposed int `json:"exposed"`
 		} `json:"models"`
 		Warp *struct {
-			Status     string          `json:"status"`
-			Stack      string          `json:"stack"`
-			Size       int             `json:"size"`
-			Preload    int             `json:"preload"`
-			Standby    int             `json:"standby"`
-			Active     int             `json:"active"`
-			Cooling    int             `json:"cooling"`
-			Registrars []WarpRegistrar `json:"registrars"`
+			Status       string          `json:"status"`
+			Stack        string          `json:"stack"`
+			Size         int             `json:"size"`
+			Preload      int             `json:"preload"`
+			Standby      int             `json:"standby"`
+			Active       int             `json:"active"`
+			Cooling      int             `json:"cooling"`
+			State        string          `json:"state"`
+			Refilling    bool            `json:"refilling"`
+			PendingRepl  int             `json:"pending_replacements"`
+			RefillPaused bool            `json:"refill_paused"`
+			Registrars   []WarpRegistrar `json:"registrars"`
 		} `json:"warp"`
 	}
 	if json.Unmarshal(body, &hz) == nil {
@@ -657,6 +700,10 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 			st.WarpActive = hz.Warp.Active
 			st.WarpCooling = hz.Warp.Cooling
 			st.WarpRegistrars = hz.Warp.Registrars
+			st.WarpState = hz.Warp.State
+			st.WarpRefilling = hz.Warp.Refilling
+			st.WarpPendingRepl = hz.Warp.PendingRepl
+			st.WarpRefillPaused = hz.Warp.RefillPaused
 			e.mu.Lock()
 			e.warpCooling = hz.Warp.Cooling
 			e.mu.Unlock()

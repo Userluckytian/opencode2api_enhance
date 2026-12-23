@@ -181,6 +181,9 @@ func main() {
 			slog.Info("engine disabled by config; skip auto start")
 			return
 		}
+		// 三态阶梯：未 Clash 接管时不再跳过自启——引擎以「直连起步」模式
+		// 正常拉起（warp.enabled=false、proxies=["direct"]，开箱即用）；
+		// 接管后同一路径自动升级为 WARP 优先。engine_enabled 仍是总开关。
 		if err := managerInst.StartFreeTierEngine(engineRunner); err != nil {
 			slog.Warn("free-tier engine unavailable", "error", err, "hint", "把 opencode2api-win 放到 bin/ 目录")
 		} else {
@@ -190,6 +193,9 @@ func main() {
 	go managerInst.WatchdogFreeTierEngine(engineRunner)
 	// 节点池定时巡检：出口不足且槽位里有死节点时重新选源（不重启引擎）。
 	go managerInst.WatchNodePoolHealth()
+	// Clash 接管：启动时后台恢复一次 + 每 ~5 分钟巡查槽位（不阻断引擎启动）。
+	managerInst.AutoStartClashReg()
+	go managerInst.WatchClashReg()
 
 	// 更新清单镜像加速：桌面壳的 updater 先取 127.0.0.1:40099，再回退 GitHub。
 	// 端口被占或探测失败都不影响主服务（壳会走第二个 endpoint）。
@@ -471,6 +477,68 @@ func nodePoolRemoveHandler(m *manager.Manager) http.HandlerFunc {
 	}
 }
 
+// clashRegPreviewHandler 预览 Clash 外部控制里的节点（只读，不改配置）。
+func clashRegPreviewHandler(m *manager.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		var req struct {
+			URL    string `json:"url"`
+			Secret string `json:"secret"`
+		}
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			writeErrResp(w, http.StatusBadRequest, "请求体需含 url 和 secret")
+			return
+		}
+		writeJSONResp(w, m.ClashRegPreview(req.URL, req.Secret))
+	}
+}
+
+// clashRegApplyHandler 一键接管：导入节点 → 选优 → 映射 8 槽位 → 同步引擎。
+func clashRegApplyHandler(m *manager.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		var req manager.ClashRegApplyRequest
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			writeErrResp(w, http.StatusBadRequest, "请求体格式不正确")
+			return
+		}
+		res, err := m.ClashRegApply(req)
+		if err != nil {
+			writeErrResp(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSONResp(w, res)
+	}
+}
+
+// clashRegStopHandler 关闭接管开关（保留现有节点池，不破坏映射）。
+func clashRegStopHandler(m *manager.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		if err := m.ClashRegStop(); err != nil {
+			writeErrResp(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSONResp(w, m.ClashRegStatusOf())
+	}
+}
+
+// clashRegStatusHandler 接管状态（开关、最近同步、槽位延迟/存活/失败计数）。
+func clashRegStatusHandler(m *manager.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResp(w, m.ClashRegStatusOf())
+	}
+}
+
 // freeTierEngineHandlers 免费层引擎（40080）状态与启停。
 func freeTierEngineStatusHandler(m *manager.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -480,6 +548,7 @@ func freeTierEngineStatusHandler(m *manager.Manager) http.HandlerFunc {
 
 func freeTierEngineStartHandler(m *manager.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// 三态阶梯：未接管也可启动（直连起步模式），不再 409。
 		if err := m.StartFreeTierEngine(manager.NewRealRunner()); err != nil {
 			writeErrResp(w, http.StatusInternalServerError, err.Error())
 			return
@@ -498,6 +567,19 @@ func freeTierEngineStopHandler(m *manager.Manager) http.HandlerFunc {
 	}
 }
 
+// freeTierDirectProbeHandler 直连起步自检：本机不经任何代理能否访问上游，
+// 以及直连出口 IP。引导卡据此告诉用户「直连可用，点直连启动」还是
+// 「这台电脑直连不通，必须 Clash 接管」。全程显式绕开系统/环境代理。
+func freeTierDirectProbeHandler(m *manager.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeErrResp(w, http.StatusMethodNotAllowed, "GET only")
+			return
+		}
+		writeJSONResp(w, m.ProbeDirectReachability())
+	}
+}
+
 // freeTierEngineRestartHandler 重启引擎。
 //
 // ?async=1 时立刻返回（状态为 starting），重启在后台跑完。
@@ -506,6 +588,7 @@ func freeTierEngineStopHandler(m *manager.Manager) http.HandlerFunc {
 // 不该付出这个代价。异步模式下前端靠 /free-tier/status 轮询观察进度。
 func freeTierEngineRestartHandler(m *manager.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// 三态阶梯：重启对两种模式都可用（直连↔WARP 切换也走这里）。
 		async := r.URL.Query().Get("async") == "1"
 		if async {
 			go func() {
@@ -584,6 +667,12 @@ func freeTierResetWarpCooldownHandler(m *manager.Manager) http.HandlerFunc {
 // 黑名单周期内）。用户若确认环境已变，可再单独点「重置出口冷却」。
 func freeTierRetryWarpHandler(m *manager.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// 重试 WARP 只对已接管的 WARP 模式有意义：未接管时引擎在直连态，
+		// 没有 WARP 池可重试，给一句人话引导。
+		if !m.ClashRegUnlocked() {
+			writeErrResp(w, http.StatusConflict, "当前为直连模式，无需重试 WARP；请先在 OpenCode 页完成 Clash 接管")
+			return
+		}
 		if err := m.ConfigSet("engine_warp_enabled", "true"); err != nil {
 			writeErrResp(w, http.StatusInternalServerError, err.Error())
 			return
@@ -677,6 +766,13 @@ func registerHTTPRoutes(mux *http.ServeMux, managerInst *manager.Manager, plugin
 	mux.HandleFunc("/api/admin/node-pool/apply", loggingMiddleware(requireAuth(nodePoolApplyHandler(managerInst))))
 	mux.HandleFunc("/api/admin/node-pool/stop", loggingMiddleware(requireAuth(nodePoolStopHandler(managerInst))))
 	mux.HandleFunc("/api/admin/node-pool/remove", loggingMiddleware(requireAuth(nodePoolRemoveHandler(managerInst))))
+	// Clash 外部控制一键接管 WARP 注册源（只读 Clash，不切业务分组）
+	mux.HandleFunc("/api/admin/clash-reg/preview", loggingMiddleware(requireAuth(clashRegPreviewHandler(managerInst))))
+	mux.HandleFunc("/api/admin/clash-reg/apply", loggingMiddleware(requireAuth(clashRegApplyHandler(managerInst))))
+	mux.HandleFunc("/api/admin/clash-reg/stop", loggingMiddleware(requireAuth(clashRegStopHandler(managerInst))))
+	mux.HandleFunc("/api/admin/clash-reg/status", loggingMiddleware(requireAuth(clashRegStatusHandler(managerInst))))
+	// 直连起步自检：本机能否不经代理访问上游 + 出口 IP（引导卡渲染用）。
+	mux.HandleFunc("/api/admin/free-tier/direct-probe", loggingMiddleware(requireAuth(freeTierDirectProbeHandler(managerInst))))
 	// 诊断：四服务自检 + 配置/二进制检查
 	mux.HandleFunc("/api/admin/diag", loggingMiddleware(requireAuth(diagHandler(managerInst))))
 	// 失败聚合：从调用日志现算「厂商 × 错误码」

@@ -60,6 +60,18 @@ type Manager struct {
 	nodeFarm            *nodeFarm
 	nodePoolRefreshOnce sync.Once
 
+	// clashRegMu / clashRegDelays 最近一次从 Clash /proxies 读到的节点延迟
+	// （按节点名），供状态接口展示槽位延迟。见 clashreg.go。
+	clashRegMu     sync.Mutex
+	clashRegDelays map[string]int
+
+	// directEgressMu 缓存「本机直连出口 IP」探测结果（直连起步模式面板展示）。
+	// 见 clashreg.go 的 probeDirectEgress。
+	directEgressMu       sync.Mutex
+	directEgressIP       string
+	directEgressAt       time.Time
+	directEgressFetching bool
+
 	// updateManifestMu / updateManifestCache 更新清单镜像加速的改写缓存。
 	// 见 updatemirror.go：只服务桌面壳的 updater，按平台缓存 5 分钟。
 	updateManifestMu    sync.Mutex

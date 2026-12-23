@@ -149,6 +149,19 @@ type Config struct {
 	// EngineChannelOrder 免费通道的顺序档位（warp_first / key_first）。
 	// 空 = 默认 warp_first（先走 WARP 出口，失败再用 key）。
 	EngineChannelOrder string `json:"engine_channel_order,omitempty"`
+
+	// ---- Clash 外部控制接管 WARP 注册源（见 clashreg.go）----
+	// ClashExternalURL Clash/mihomo 外部控制地址（如 http://127.0.0.1:9097）。
+	// 只允许本机/局域网地址，防 SSRF。
+	ClashExternalURL string `json:"clash_external_url,omitempty"`
+	// ClashAuthToken 外部控制 secret（只写不读，任何接口都不回显明文）。
+	ClashAuthToken string `json:"clash_auth_token,omitempty"`
+	// ClashRegEnabled 是否启用「Clash 一键接管 WARP 注册源」。
+	ClashRegEnabled *bool `json:"clash_reg_enabled,omitempty"`
+	// ClashRegLastSync 最近一次成功同步的时间（RFC3339）。
+	ClashRegLastSync string `json:"clash_reg_last_sync,omitempty"`
+	// ClashRegWarning 最近一次巡查/同步的告警（面板展示，空 = 正常）。
+	ClashRegWarning string `json:"clash_reg_warning,omitempty"`
 	// EngineWarpAutoFallback WARP 池起不来时自动降级为直连（默认开启）。
 	//
 	// 为什么必须有：引擎的 usesWARP() 只看「WARP 池对象是否存在」，不看池里有没有
@@ -367,6 +380,20 @@ func (m *Manager) ConfigGet(key string) (string, error) {
 		return strconv.FormatBool(engineFreeOnly(cfg)), nil
 	case "engine_channel_order":
 		return engineChannelOrder(cfg), nil
+	case "clash_external_url":
+		return cfg.ClashExternalURL, nil
+	case "clash_auth_token":
+		// secret 绝不回显明文，也不暴露长度：有值只返回固定掩码。
+		if cfg.ClashAuthToken != "" {
+			return "******", nil
+		}
+		return "", nil
+	case "clash_reg_enabled":
+		return strconv.FormatBool(clashRegEnabled(cfg)), nil
+	case "clash_reg_last_sync":
+		return cfg.ClashRegLastSync, nil
+	case "clash_reg_warning":
+		return cfg.ClashRegWarning, nil
 	}
 	return "", fmt.Errorf("unknown config key: %s", key)
 }
@@ -599,6 +626,20 @@ func (m *Manager) ConfigSet(key, value string) error {
 			return fmt.Errorf("engine_channel_order 只能是 %s 或 %s", ChannelOrderWarpFirst, ChannelOrderKeyFirst)
 		}
 		cfg.EngineChannelOrder = v
+	case "clash_external_url":
+		cfg.ClashExternalURL = strings.TrimSpace(value)
+	case "clash_auth_token":
+		cfg.ClashAuthToken = strings.TrimSpace(value)
+	case "clash_reg_enabled":
+		b, err := parseBool()
+		if err != nil {
+			return err
+		}
+		cfg.ClashRegEnabled = &b
+	case "clash_reg_last_sync":
+		cfg.ClashRegLastSync = strings.TrimSpace(value)
+	case "clash_reg_warning":
+		cfg.ClashRegWarning = strings.TrimSpace(value)
 	default:
 		return fmt.Errorf("unknown config key: %s", key)
 	}

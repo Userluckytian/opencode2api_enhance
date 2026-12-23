@@ -475,6 +475,15 @@ func (m *Manager) restartEngineAsync() {
 		log.Printf("node pool: engine disabled by config; skip restart")
 		return
 	}
+	// 尊重用户在面板上的显式停止：引擎处于 stopped 态时只写配置，不擅自拉起。
+	eng := m.FreeTierEngine()
+	eng.mu.Lock()
+	userStopped := eng.state == "stopped"
+	eng.mu.Unlock()
+	if userStopped {
+		log.Printf("node pool: engine stopped by user; config updated, skip restart")
+		return
+	}
 	go func() {
 		if err := m.RestartFreeTierEngine(NewRealRunner()); err != nil {
 			log.Printf("restart engine after node pool sync failed: %v", err)
