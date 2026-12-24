@@ -19,7 +19,9 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 // parentCheckTimeout 单次父进程查询超时（小于 5s 看护间隔）。
@@ -34,33 +36,108 @@ const tasklistProbeTimeout = 2 * time.Second
 func parentReparented(int) bool { return false }
 
 // parentCheck 查询指定 PID：返回 (存活, 启动时间 FILETIME 刻度, 查询错误)。
-// err != nil 表示「未知」（CIM/powershell 故障、超时，且 tasklist 第二探活也
-// 失败），调用方按保守语义处理；进程确不存在时 alive=false 且 err=nil。
+// err != nil 表示「未知」（所有探活都失败），调用方按保守语义处理（视为存活）；
+// 进程确不存在时 alive=false 且 err=nil。
 //
-// 复核 P1-2：CIM 路径的任何「未知」结果（超时、exec 错误、输出无法识别）都先
-// 走 tasklistProbe，而不是直接上报未知。WMI 仓库损坏或 PowerShell 被策略禁用
-// 时，旧实现连续 3 次（≈15s）即误判父进程死亡并退出健康服务，与 Watchdog 形成
-// 拉起循环。tasklist 明确存活 → (true, 0, nil)（started=0 = 不校验启动时间）；
-// 明确死亡 → (false, 0, nil)；tasklist 也失败才返回原 CIM 错误。
+// 2026-12-15 重构：首选 Win32 API 直连探活（parentCheckNative：OpenProcess +
+// GetProcessTimes + WaitForSingleObject），不启动 PowerShell/tasklist 子进程，
+// 微秒级返回，不受系统繁忙影响（实测繁忙时 CIM 查询 4s 超时 + tasklist 2s 超时
+// 连续 3 次 → 误判父进程消失 → provider-service 自杀并杀掉全部插件）。
+// 只有 native 不可用（罕见）才回退到旧的 CIM → tasklist 路径。
+// 任一路径给出明确结论时返回 (alive, started, nil)；native 拿不到启动时间时
+// 返回 started=0（退化为 PID-only 比对，不误判 PID 复用）。
 func parentCheck(pid int) (bool, int64, error) {
 	if pid <= 0 {
 		return false, 0, fmt.Errorf("无效 PID %d", pid)
 	}
-	alive, started, err := parentCheckCIM(pid)
+	if alive, started, ok := parentCheckNative(pid); ok {
+		return alive, started, nil
+	}
+	alive, _, err := parentCheckCIM(pid)
 	if err == nil {
-		return alive, started, nil // CIM 成功路径不变（保留 FILETIME 指纹）
+		// 刻意不返回 CIM 的启动时间：CIM 的 CreationDate.ToFileTime() 与 native
+		// GetProcessTimes 的 FILETIME 有 100ns 级舍入差（实测差 8 个 tick），若两条
+		// 路径交替返回 started，会被误判成「启动时间变了 = PID 复用」→ 误杀。
+		// 统一只用 native 的指纹；CIM 降级路径返回 started=0（退化为 PID-only 比对）。
+		return alive, 0, nil
 	}
 	alive2, ok := tasklistProbe(pid)
 	if !ok {
-		return false, 0, err // 两个探活都失败 → 未知（保留 CIM 的原始错误）
+		return false, 0, err // 全部探活都失败 → 未知（保留 CIM 的原始错误）
 	}
 	if alive2 {
-		slog.Warn("parent check: CIM unavailable, tasklist says alive; degrading to PID-only",
+		slog.Warn("parent check: native/CIM unavailable, tasklist says alive; degrading to PID-only",
 			"pid", pid, "error", err)
 		return true, 0, nil
 	}
-	slog.Warn("parent check: CIM unavailable, tasklist says gone", "pid", pid, "error", err)
+	slog.Warn("parent check: native/CIM unavailable, tasklist says gone", "pid", pid, "error", err)
 	return false, 0, nil
+}
+
+// ---- Win32 API 直连探活（不依赖任何子进程） ----
+
+var (
+	modKernel32             = syscall.NewLazyDLL("kernel32.dll")
+	procOpenProcess         = modKernel32.NewProc("OpenProcess")
+	procGetProcessTimes     = modKernel32.NewProc("GetProcessTimes")
+	procWaitForSingleObject = modKernel32.NewProc("WaitForSingleObject")
+	procCloseHandleKernel   = modKernel32.NewProc("CloseHandle")
+)
+
+const (
+	processQueryLimitedInformation = 0x1000
+	synchronize                    = 0x00100000
+	waitObject0                    = 0x00000000
+	waitTimeout                    = 0x00000102
+	errorAccessDenied              = 5
+	errorInvalidParameter          = 87
+)
+
+// parentCheckNative 用 Win32 API 探活：OpenProcess + GetProcessTimes +
+// WaitForSingleObject(0)。返回 (alive, started, ok)：
+//   - ok=false：本路径也不可用（调用方回退 CIM/tasklist）；
+//   - alive=true/false：明确结论；
+//   - started：进程创建时间 FILETIME（UTC 100ns，与 CIM CreationDate FILETIME 同刻度），
+//     0 = 拿不到（退化为 PID-only）。
+//
+// 错误语义：OpenProcess 返回 ERROR_INVALID_PARAMETER = 进程不存在（明确死亡）；
+// ERROR_ACCESS_DENIED = 进程存在但无权打开（视为存活）；其它错误 → ok=false。
+func parentCheckNative(pid int) (alive bool, started int64, ok bool) {
+	if pid <= 0 {
+		return false, 0, false
+	}
+	// 必须同时申请 SYNCHRONIZE：PROCESS_QUERY_LIMITED_INFORMATION 的句柄不能用于
+	// WaitForSingleObject（实测返回 WAIT_FAILED / ACCESS_DENIED），而等待对象是最可靠的
+	// 「是否已退出」判据。
+	h, _, callErr := procOpenProcess.Call(processQueryLimitedInformation|synchronize, 0, uintptr(pid))
+	if h == 0 {
+		errno, isErrno := callErr.(syscall.Errno)
+		switch {
+		case isErrno && errno == errorInvalidParameter:
+			return false, 0, true // 进程不存在
+		case isErrno && errno == errorAccessDenied:
+			return true, 0, true // 存在但打不开：保守视为存活
+		default:
+			return false, 0, false // 未知，交给后面的探活
+		}
+	}
+	defer procCloseHandleKernel.Call(h)
+	// WaitForSingleObject(h, 0)：WAIT_TIMEOUT = 仍在运行；WAIT_OBJECT_0 = 已退出。
+	r, _, _ := procWaitForSingleObject.Call(h, 0)
+	if r == waitTimeout {
+		var ct, et, kt, ut syscall.Filetime
+		if ok2, _, _ := procGetProcessTimes.Call(h,
+			uintptr(unsafe.Pointer(&ct)), uintptr(unsafe.Pointer(&et)),
+			uintptr(unsafe.Pointer(&kt)), uintptr(unsafe.Pointer(&ut))); ok2 != 0 {
+			started = (int64(ct.HighDateTime) << 32) | int64(ct.LowDateTime)
+		}
+		return true, started, true
+	}
+	if r == waitObject0 {
+		return false, 0, true
+	}
+	// 其它返回值（理论上不会出现）：保守视为存活，不提供启动时间。
+	return true, 0, true
 }
 
 // parentCheckCIM 定向 CIM 单查（存在性 + CreationDate FILETIME 指纹）。

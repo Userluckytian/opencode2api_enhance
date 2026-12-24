@@ -19,9 +19,13 @@
 // 语义（Getppid 保持创建者 PID），平台实现恒 false，仍走 parentCheck。
 //
 // 查询失败语义：查询失败 ≠ 父进程死亡（WMI 仓库抖动 / powershell 超时等偶发）。
-// 单轮失败按「存活」处理，连续 failLimit 次（默认 3 次 ≈ 15s）才判定死亡——
-// 宁可多等，不可把还在服务的进程退掉。Windows 的 parentCheck 在 CIM 失败时还有
-// tasklist 第二探活（复核 P1-2），只有两个探活都失败才算「未知」。
+// 2026-12-15 修正：失败**永不**计入死亡判定（原先连续 failLimit 次失败即判死，
+// 实测系统繁忙时 CIM/powershell 查询超时 → tasklist 也超时 → 3 次失败后
+// provider-service 误判「父进程已消失」，杀掉全部插件并退出，管理面 Watchdog
+// 50s 后才重新拉起，正在跑的签到全部中断）。查询失败只记日志（failures 仅作
+// 观测计数，成功一轮清零）；判死只认确凿信号：查询成功且进程不存在、启动时间
+// 与记录不符（PID 复用）、POSIX reparent。Windows 侧 parentCheck 在 CIM 失败时
+// 会先降级到 Win32 API 直连探活（不依赖子进程，不受系统繁忙影响），再到 tasklist。
 //
 // 本文件为平台无关的可测内核；平台相关部分在 parentwatch_windows.go /
 // parentwatch_other.go（parentCheck / parentReparented）。禁止引入外部依赖。
@@ -39,7 +43,8 @@ import (
 const (
 	// ParentWatchInterval 每 5 秒检查一次父进程。
 	ParentWatchInterval = 5 * time.Second
-	// ParentWatchFailLimit 连续查询失败达到此数才判定父进程死亡（3 次 ≈ 15s）。
+	// ParentWatchFailLimit 已废弃（保留常量仅为兼容旧测试/日志）：
+	// 2026-12-15 起查询失败永不计入死亡判定，见 parentWatchTick。
 	ParentWatchFailLimit = 3
 )
 
@@ -154,7 +159,8 @@ func parentWatchLoop(ctx context.Context, spec parentWatchSpec, key parentProces
 //  0. 平台报 reparent（POSIX getppid 变化）→ 死（确凿，P1-1；僵尸父进程也逃不掉）
 //  1. 查询成功且进程不存在 → 死（确凿）
 //  2. 查询成功但启动时间与记录不符 → 死（PID 被复用，原父进程必然已退出）
-//  3. 查询连续失败达 failLimit → 判死（兜底；单次失败保守视为存活）
+//
+// 查询失败（err != nil）永远返回 false（保守视为存活），不再有「连续失败 N 次判死」。
 func parentWatchTick(spec parentWatchSpec, key parentProcessKey, st *parentWatchState) bool {
 	if spec.reparented != nil && spec.reparented(key.pid) {
 		slog.Warn("parent watch: process reparented, original parent gone", "ppid", key.pid)
@@ -162,10 +168,14 @@ func parentWatchTick(spec parentWatchSpec, key parentProcessKey, st *parentWatch
 	}
 	alive, started, err := spec.check(key.pid)
 	if err != nil {
+		// 查询失败 ≠ 父进程死亡：只记日志（failures 仅作观测计数），永不据此判死。
+		// 2026-12-15：系统繁忙时 CIM/powershell 查询超时连续 3 次曾导致误杀
+		// provider-service（连插件一起被杀，签到中断）。确凿死亡一定会由下面
+		// 查询成功路径（alive=false / 启动时间不符）或 reparent 给出。
 		st.failures++
-		slog.Warn("parent watch query failed (treated as alive, conservative)",
-			"ppid", key.pid, "consecutiveFailures", st.failures, "limit", spec.failLimit, "error", err)
-		return st.failures >= spec.failLimit
+		slog.Warn("parent watch query failed (treated as alive, conservative; not counted as death)",
+			"ppid", key.pid, "consecutiveFailures", st.failures, "error", err)
+		return false
 	}
 	st.failures = 0
 	if !alive {
