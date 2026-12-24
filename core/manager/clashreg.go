@@ -403,6 +403,26 @@ func (m *Manager) ClashRegPreview(rawURL, secret string) ClashRegPreview {
 	}
 	out.Summary.Total = len(nodes)
 	out.Summary.UniqueIP = len(unique)
+	// 预览顺序 = 实际选源优先级（valid 在前、其中延迟升序、其余靠后、同级按名），
+	// 所见即所得：前 N 行就是即将入槽的候选，不再按名称排序把 CF 系顶到首页。
+	// 注意与 selectClashRegNodes 的差异：预览不过滤 udpOnly/excludeCF（要让用户
+	// 看见被剔除者及原因），只调整排序；真正的取舍在 apply。
+	sort.SliceStable(nodes, func(i, j int) bool {
+		vi := !nodes[i].CF && (nodes[i].UDP || nodes[i].Delay > 0)
+		vj := !nodes[j].CF && (nodes[j].UDP || nodes[j].Delay > 0)
+		if vi != vj {
+			return vi
+		}
+		zi := nodes[i].Delay <= 0
+		zj := nodes[j].Delay <= 0
+		if vi && zi != zj {
+			return !zi // 有效节点里非 0 延迟优先
+		}
+		if vi && nodes[i].Delay != nodes[j].Delay {
+			return nodes[i].Delay < nodes[j].Delay
+		}
+		return nodes[i].Name < nodes[j].Name
+	})
 	return out
 }
 

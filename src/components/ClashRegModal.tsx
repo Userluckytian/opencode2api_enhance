@@ -16,6 +16,7 @@ import Modal from './Modal'
 import {
   api,
   type ClashRegApplyResult,
+  type ClashRegNode,
   type ClashRegPreview,
   type ClashRegStatus,
 } from '../lib/api'
@@ -423,7 +424,21 @@ export default function ClashRegModal({
               CF 剔除 <b className="tabular-nums">{preview.summary?.cf ?? 0}</b>
             </span>
           </div>
-          {preview.nodes && preview.nodes.length > 0 ? (
+          {preview.nodes && preview.nodes.length > 0 ? (() => {
+            // 与后端 selectClashRegNodes/preview 同规则排序（旧后端未排序时这里兜底）：
+            // 有效（非CF且可用）在前、其中延迟升序，前 12 行 = 即将入槽的候选。
+            const isV = (n: ClashRegNode) => !n.cf && (n.udp || n.delay > 0)
+            const sorted = [...preview.nodes].sort((a, b) => {
+              const va = isV(a)
+              const vb = isV(b)
+              if (va !== vb) return va ? -1 : 1
+              const za = a.delay <= 0
+              const zb = b.delay <= 0
+              if (va && za !== zb) return za ? 1 : -1
+              if (va && a.delay !== b.delay) return a.delay - b.delay
+              return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+            })
+            return (
             <div className="rounded-xl border border-zinc-100 overflow-hidden">
               <table className="w-full text-[12px]">
                 <thead className="bg-zinc-50 text-zinc-500">
@@ -436,7 +451,7 @@ export default function ClashRegModal({
                   </tr>
                 </thead>
                 <tbody>
-                  {preview.nodes.slice(0, 12).map((n, i) => (
+                  {sorted.slice(0, 12).map((n, i) => (
                     <tr key={`${n.name}-${i}`} className="border-t border-zinc-100">
                       <td className="px-3 py-1.5 text-zinc-800 truncate max-w-[260px]" title={`${n.name} · ${n.server}:${n.port}`}>
                         <span className={clsx('inline-block w-1.5 h-1.5 rounded-full mr-1.5', n.alive ? 'bg-green-500' : 'bg-zinc-300')} />
@@ -464,11 +479,12 @@ export default function ClashRegModal({
               </table>
               {preview.nodes.length > 12 ? (
                 <div className="px-3 py-1.5 text-[11px] text-zinc-400 bg-zinc-50 border-t border-zinc-100">
-                  仅显示前 12 行，共 {preview.nodes.length} 个节点
+                  前 12 行 = 最优先入槽的候选（有效在前、延迟升序），共 {preview.nodes.length} 个节点
                 </div>
               ) : null}
             </div>
-          ) : (
+            )
+          })() : (
             <div className="text-[12px] text-zinc-400">未返回节点。</div>
           )}
         </div>
