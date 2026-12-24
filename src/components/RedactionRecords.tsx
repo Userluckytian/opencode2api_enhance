@@ -194,8 +194,10 @@ export default function RedactionRecords({
         只保存请求元数据、命中类型、占位符与首字符提示，<b>不保存原值</b>；最多保留 30 天 / 100MB。
       </div>
 
-      {/* 摘要 */}
-      <div className="text-[11px] text-zinc-400 -mb-2">以下统计为当前筛选范围内的汇总（分页前）</div>
+      {/* 摘要：原 -mb-2 在 v4 space-y 下整体覆盖了默认 16px 间距并把统计卡
+          上提 8px，实测压住本行文字尾 6px（遮挡）。改正数小间距紧贴卡片，
+          不再用负 margin。 */}
+      <div className="text-[11px] text-zinc-400 mb-1">以下统计为当前筛选范围内的汇总（分页前）</div>
       <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
         {[
           { label: '脱敏请求', value: summary?.requests ?? 0, tone: 'text-zinc-900' },
