@@ -73,6 +73,9 @@ export default function ClashRegModal({
   // 勾选的节点指纹（预览默认按选源优先级勾好前 count 行，用户可改）。
   // 非空 = 白名单：应用与巡查只在其中选；全不勾 = 自动选源。
   const [checked, setChecked] = useState<Set<string>>(new Set())
+  // 预览默认展示前 12 行（够覆盖 8 槽位 + 少量），点「展开」放开到 40 行，
+  // 便于勾选更多劣化替补（Q2：展示 12 但想勾到 16+ 的诉求）。
+  const [showAll, setShowAll] = useState(false)
 
   const [applying, setApplying] = useState(false)
   const [applyErr, setApplyErr] = useState('')
@@ -115,6 +118,7 @@ export default function ClashRegModal({
       return
     }
     setPreviewing(true)
+    setShowAll(false)
     try {
       const r = await api.clashRegPreview(url.trim(), secret)
       setPreview(r)
@@ -440,7 +444,7 @@ export default function ClashRegModal({
           </div>
           {preview.nodes && preview.nodes.length > 0 ? (() => {
             // 与后端 selectClashRegNodes/preview 同规则排序（旧后端未排序时这里兜底）：
-            // 有效（非CF且可用）在前、其中延迟升序，前 12 行 = 即将入槽的候选。
+            // 有效（非CF且可用）在前、其中延迟升序，前 12 行 = 最优先入槽的候选。
             const isV = (n: ClashRegNode) => !n.cf && (n.udp || n.delay > 0)
             const countN = Math.max(1, Number.parseInt(count, 10) || 8)
             const sorted = [...preview.nodes].sort((a, b) => {
@@ -453,6 +457,9 @@ export default function ClashRegModal({
               if (va && a.delay !== b.delay) return a.delay - b.delay
               return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
             })
+            // 表头「全选」只作用于当前可见行，避免收起态下勾了看不见的节点。
+            const visible = showAll ? sorted : sorted.slice(0, 12)
+            const visibleFP = visible.filter((x) => x.fingerprint)
             return (
             <div className="rounded-xl border border-zinc-100 overflow-hidden">
               <table className="w-full text-[12px]">
@@ -462,14 +469,15 @@ export default function ClashRegModal({
                       <input
                         type="checkbox"
                         className="accent-teal-600"
-                        title="全选/全不选可见节点（全不选 = 自动选源）"
-                        checked={sorted.filter((x) => x.fingerprint).length > 0 && sorted.filter((x) => x.fingerprint && checked.has(x.fingerprint)).length === sorted.filter((x) => x.fingerprint).length}
+                        title="全选/全不选当前可见节点（全不选 = 自动选源；要勾更多先点下方展开）"
+                        checked={visibleFP.length > 0 && visibleFP.every((x) => checked.has(x.fingerprint as string))}
                         onChange={(e) => {
-                          if (e.target.checked) {
-                            setChecked(new Set(sorted.filter((x) => x.fingerprint).map((x) => x.fingerprint as string)))
-                          } else {
-                            setChecked(new Set())
-                          }
+                          setChecked((prev) => {
+                            const next = new Set(prev)
+                            if (e.target.checked) visibleFP.forEach((x) => next.add(x.fingerprint as string))
+                            else visibleFP.forEach((x) => next.delete(x.fingerprint as string))
+                            return next
+                          })
                         }}
                       />
                     </th>
@@ -481,7 +489,7 @@ export default function ClashRegModal({
                   </tr>
                 </thead>
                 <tbody>
-                  {sorted.slice(0, 12).map((n, i) => (
+                  {visible.map((n, i) => (
                     <tr key={`${n.name}-${i}`} className="border-t border-zinc-100">
                       <td className="px-2 py-1.5 text-center">
                         <input
@@ -526,11 +534,19 @@ export default function ClashRegModal({
                   ))}
                 </tbody>
               </table>
-              {preview.nodes.length > 12 ? (
-                <div className="px-3 py-1.5 text-[11px] text-zinc-400 bg-zinc-50 border-t border-zinc-100">
+              <div className="px-3 py-1.5 text-[11px] text-zinc-400 bg-zinc-50 border-t border-zinc-100 flex items-center gap-2 flex-wrap">
+                <span>
                   已勾 {checked.size} 个：前 {countN} 个进注册槽位，其余作为劣化替补（巡查只在这批里换源）。共 {preview.nodes.length} 个节点；全不勾 = 交回自动选源
-                </div>
-              ) : null}
+                </span>
+                {preview.nodes.length > 12 ? (
+                  <button
+                    onClick={() => setShowAll((v) => !v)}
+                    className="ml-auto text-teal-700 hover:underline flex-none"
+                  >
+                    {showAll ? `收起（只看前 12）` : `展开全部 ${preview.nodes.length} 行`}
+                  </button>
+                ) : null}
+              </div>
             </div>
             )
           })() : (
