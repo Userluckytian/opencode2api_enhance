@@ -279,7 +279,17 @@ jobs:
           fi
           mkdir -p bin
           if [ "${asset##*.}" = "zip" ]; then
-            unzip -oq "$tmp/$asset" -d "$tmp"
+            # Windows runner 的 Git Bash 没有 unzip（v2.2.0 发版实测 exit 127）。
+            # 依次兜底：unzip → bsdtar（Win10+ 自带 tar 即 libarchive，能解 zip）
+            # → powershell Expand-Archive。
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -oq "$tmp/$asset" -d "$tmp"
+            elif tar -xf "$tmp/$asset" -C "$tmp" 2>/dev/null; then
+              :
+            else
+              ps_tmp="$(cygpath -w "$tmp")" || { echo "::error::无法解压 zip（unzip/tar 均不可用）"; exit 1; }
+              powershell.exe -NoProfile -Command "Expand-Archive -Force '$ps_tmp\\$asset' '$ps_tmp'" >/dev/null
+            fi
             # 官方 zip 里的文件名带平台后缀（mihomo-windows-amd64.exe）
             src="$(find "$tmp" -type f -name '*.exe' -print -quit)"
             [ -n "$src" ] || { echo "::error::压缩包里没有 .exe"; exit 1; }
