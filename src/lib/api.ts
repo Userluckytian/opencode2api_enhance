@@ -456,7 +456,7 @@ export type RedactionRecordSummary = {
   masked: number
   warned: number
   blocked: number
-  by_kind: RedactionRecordKindCount[]
+  by_kind: RedactionRecordKindCount[] | null
   by_service?: Record<string, number>
 }
 

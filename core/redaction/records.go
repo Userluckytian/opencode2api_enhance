@@ -534,7 +534,9 @@ func (s *RecordStore) List(f RecordFilter) RecordPage {
 }
 
 func summarizeRecords(records []Record) RecordSummary {
-	sum := RecordSummary{ByService: map[string]int{}}
+	// ByKind 与 Items 同纪律：无命中时序列化为 []，不是 null——前端跨版本
+	// 直接读 .length/.slice 不再需要判空兜底。
+	sum := RecordSummary{ByService: map[string]int{}, ByKind: []RecordKindCount{}}
 	kindCounts := map[string]*RecordKindCount{}
 	for _, r := range records {
 		sum.Requests++

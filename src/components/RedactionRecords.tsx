@@ -176,7 +176,13 @@ export default function RedactionRecords({
     }
   }
 
-  const summary = page?.summary
+  // 后端零记录时 summary.by_kind 会序列化成 null（Go nil slice）；直接读
+  // .length/.slice 会抛 TypeError 致整页白屏。这里归一化成数组兜底
+  // （后端也已改为返回 []，双保险防跨版本）。
+  const rawSummary = page?.summary
+  const summary = rawSummary
+    ? { ...rawSummary, by_kind: rawSummary.by_kind ?? [] }
+    : null
   const items = page?.items ?? []
   const total = page?.total ?? 0
 
