@@ -362,6 +362,58 @@ export type ConfigView = {
   engine_fallback_direct?: boolean
 }
 
+// ── 隐私脱敏（仅供应商服务 30080） ──────────────────────────────────────
+
+export type RedactionRule = { kind: string; prefix?: string; regex?: string }
+export type RedactionAction = '' | 'mask' | 'warn' | 'block'
+
+export type RedactionConfig = {
+  enabled: boolean
+  secrets: boolean
+  personal: boolean
+  kinds?: Record<string, boolean>
+  words?: string[]
+  words_any_case?: boolean
+  words_whole?: boolean
+  rules?: RedactionRule[]
+  actions?: Record<string, string>
+  action_secrets?: RedactionAction
+  action_personal?: RedactionAction
+  action_words?: RedactionAction
+  allow?: string[]
+  shape?: boolean
+}
+
+export type RedactionCategory = {
+  id: string
+  name: string
+  summary: string
+  on: boolean
+}
+
+export type RedactionView = {
+  config: RedactionConfig
+  categories: RedactionCategory[]
+  active: boolean
+  engine: string
+  scope: string
+}
+
+export type RedactionHit = {
+  placeholder: string
+  kind: string
+  by: string
+  action?: string
+  head?: string
+  len: number
+  count: number
+}
+
+export type RedactionPreview = {
+  masked: string
+  hits: RedactionHit[]
+  n: number
+}
 /** 免费通道顺序档位 */
 export type ChannelOrder = 'warp_first' | 'key_first'
 
@@ -1234,6 +1286,11 @@ export const api = {
   // 配置
   configGet: () => req<ConfigView>('GET', '/config'),
   configSet: (key: string, value: string) => req<void>('POST', '/config/set', { key, value }),
+  // 隐私脱敏（供应商服务 30080；仅规则引擎）
+  redactionGet: () => req<RedactionView>('GET', '/redaction'),
+  redactionSave: (cfg: RedactionConfig) => req<RedactionView>('POST', '/redaction', cfg),
+  redactionPreview: (text: string, cfg: RedactionConfig) =>
+    req<RedactionPreview>('POST', '/redaction/preview', { text, config: cfg }),
   // 免费层 Bun sidecar：状态 / 环境检查 / 重启
   // 免费层引擎（40080，opencode2api-win）
   freeTierEngineStatus: () => req<FreeTierEngineStatus>('GET', '/free-tier/status'),
