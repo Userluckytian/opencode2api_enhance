@@ -383,7 +383,7 @@ func ViewOf(cfg Config) View {
 		Categories:  CategoriesView(cfg),
 		Active:      cfg.Enabled,
 		Engine:      "rules",
-		Scope:       "仅作用于供应商服务（30080）；免费层引擎（40080）不在本进程内，暂不覆盖。",
+		Scope:       "统一模块：覆盖供应商服务（30080）与免费层网关（40080）；当前为规则引擎，本地模型与图片 OCR 后续提供。",
 		ActionKinds: actionKindsFor(cfg),
 	}
 }
@@ -533,4 +533,19 @@ func Scrub(s string) string { return redact.Scrub(s) }
 func IsBlocked(err error) bool {
 	var b *BlockedError
 	return errors.As(err, &b)
+}
+
+// SafeErrorMessage returns a user-facing explanation that names only the
+// kind and a short hint, never the masked value. Shared by protocol handlers
+// and the transparent proxy adapter.
+func SafeErrorMessage(err error) string {
+	var b *BlockedError
+	if errors.As(err, &b) {
+		hint := b.Kind
+		if b.Head != "" {
+			hint += fmt.Sprintf("（%s…，%d 字符）", b.Head, b.Len)
+		}
+		return "请求被隐私脱敏拦截：命中 " + hint + "，未发送到上游。"
+	}
+	return "隐私脱敏处理失败，请求未发送到上游。"
 }

@@ -2,10 +2,8 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -34,16 +32,16 @@ func setupRedaction(w http.ResponseWriter) (http.ResponseWriter, func(), bool) {
 	return rw, finish, true
 }
 
-// maskUpstreamBody masks an OpenAI-Chat-shaped outbound body using the
-// saved settings. It returns the masked body, the number of replaced
-// places, grouped hit summaries (no raw values), and a BlockedError when a
-// value's action is "block".
-func maskUpstreamBody(body []byte) ([]byte, int, []redaction.Hit, error) {
-	out, raw, err := redaction.MaskJSON(body)
-	if err != nil {
-		return nil, 0, nil, err
+// maskUpstreamBodyFor masks an OpenAI-Chat-shaped outbound body through the
+// shared redaction module and records a metadata-only entry (service
+// "provider", endpoint, model). Shared by the three protocol handlers.
+func maskUpstreamBodyFor(endpoint, model string, body []byte) ([]byte, int, []redaction.Hit, error) {
+	meta := redaction.RequestMeta{
+		Service:  redaction.ServiceProvider,
+		Endpoint: endpoint,
+		Model:    model,
 	}
-	return out, redaction.MaskedPlaces(raw), redaction.GroupHits(raw), nil
+	return redaction.MaskJSONRequest(body, meta)
 }
 
 // redactionEventDetail is what the call log records for a masked request:
@@ -66,15 +64,7 @@ func redactionEventDetail(n int, hits []redaction.Hit) string {
 // redactionErrorMessage is safe to show to the caller: it names the kind and
 // a short hint, never the masked value.
 func redactionErrorMessage(err error) string {
-	var blocked *redaction.BlockedError
-	if errors.As(err, &blocked) {
-		hint := blocked.Kind
-		if blocked.Head != "" {
-			hint += "（" + blocked.Head + "…，" + strconv.Itoa(blocked.Len) + " 字符）"
-		}
-		return "请求被隐私脱敏拦截：命中 " + hint + "，未发送到上游。"
-	}
-	return "隐私脱敏处理失败，请求未发送到上游。"
+	return redaction.SafeErrorMessage(err)
 }
 
 // writeRedactionError writes the protocol-native error response for a

@@ -3,6 +3,7 @@ package manager
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 
 	"github.com/6Kmfi6HP/opencode2api/core/redaction"
 )
@@ -85,5 +86,54 @@ func (m *Manager) RedactionPreviewHandler() http.HandlerFunc {
 			"hits":   redaction.GroupHits(hits),
 			"n":      redaction.MaskedPlaces(hits),
 		})
+	}
+}
+
+// RedactionRecordsHandler serves GET/DELETE /api/admin/redaction/records.
+//
+// It queries the shared redaction-records directory configured at startup
+// (the manager and the provider-service each append their own daily file, so
+// records from both 30080 and 40080 show in one list). Only metadata and
+// hints are stored; raw values are never written to disk.
+func (m *Manager) RedactionRecordsHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			q := r.URL.Query()
+			days := 7
+			if v, err := strconv.Atoi(q.Get("days")); err == nil && v > 0 {
+				days = v
+			}
+			if days > redaction.RecordKeepDays {
+				days = redaction.RecordKeepDays
+			}
+			limit := 200
+			if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 {
+				limit = v
+			}
+			offset := 0
+			if v, err := strconv.Atoi(q.Get("offset")); err == nil && v > 0 {
+				offset = v
+			}
+			blocked := q.Get("blocked") == "1" || q.Get("blocked") == "true"
+			page := redaction.ListRecords(redaction.RecordFilter{
+				Days:        days,
+				Service:     q.Get("service"),
+				Kind:        q.Get("kind"),
+				Query:       q.Get("q"),
+				BlockedOnly: blocked,
+				Limit:       limit,
+				Offset:      offset,
+			})
+			writeJSON(w, page)
+		case http.MethodDelete:
+			if err := redaction.ClearRecords(); err != nil {
+				writeErr(w, http.StatusInternalServerError, "clear redaction records: "+err.Error())
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true})
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
 	}
 }

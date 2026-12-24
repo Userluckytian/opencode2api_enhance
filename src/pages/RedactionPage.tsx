@@ -17,6 +17,7 @@ import {
   type RedactionRule,
   type RedactionView,
 } from '../lib/api'
+import RedactionRecords from '../components/RedactionRecords'
 
 type Act = '' | 'warn' | 'block'
 
@@ -379,6 +380,7 @@ export default function RedactionPage({
 }: {
   toast: (msg: string, ok?: boolean) => void
 }) {
+  const [tab, setTab] = useState<'settings' | 'records'>('settings')
   const [cfg, setCfg] = useState<RedactionConfig | null>(null)
   const [categories, setCategories] = useState<RedactionCategory[]>([])
   const [actionKinds, setActionKinds] = useState<RedactionActionKind[]>([])
@@ -579,6 +581,45 @@ export default function RedactionPage({
     }
   }
 
+  const tabs = (
+    <div className="inline-flex rounded-xl border border-zinc-200 bg-white p-1 shadow-sm">
+      <button
+        type="button"
+        onClick={() => setTab('settings')}
+        className={clsx(
+          'px-3 py-1.5 rounded-lg text-[12.5px] transition-colors',
+          tab === 'settings' ? 'bg-zinc-900 text-white font-medium' : 'text-zinc-600 hover:bg-zinc-100',
+        )}
+      >
+        脱敏配置
+      </button>
+      <button
+        type="button"
+        onClick={() => setTab('records')}
+        className={clsx(
+          'px-3 py-1.5 rounded-lg text-[12.5px] transition-colors',
+          tab === 'records' ? 'bg-zinc-900 text-white font-medium' : 'text-zinc-600 hover:bg-zinc-100',
+        )}
+      >
+        脱敏记录
+      </button>
+    </div>
+  )
+
+  if (tab === 'records') {
+    return (
+      <div className="p-6 space-y-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <ShieldCheck size={18} className="text-teal-700" />
+          <h1 className="text-[16px] font-semibold text-zinc-900">隐私脱敏</h1>
+          <span className="flex-1" />
+        </div>
+        {tabs}
+        <RedactionRecords toast={toast} />
+      </div>
+    )
+  }
+
   return (
     <div className="p-6 space-y-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -616,9 +657,11 @@ export default function RedactionPage({
         </button>
       </div>
 
+      {tabs}
+
       <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11.5px] leading-relaxed text-amber-800">
-        {scope || '仅作用于供应商服务（30080）；免费层引擎（40080）不在本进程内，暂不覆盖。'}
-        当前为首期<b>规则引擎</b>，本地 AI 模型与图片 OCR 暂未包含。原值仅保存在内存中，不落盘。
+        {scope || '统一模块：覆盖供应商服务（30080）与免费层网关（40080）；当前为规则引擎，本地模型与图片 OCR 后续提供。'}
+        配置同时作用于 30080 与 40080，两个端口共用同一份脱敏模块与脱敏记录。当前为<b>规则引擎</b>，本地 AI 模型与图片 OCR 暂未包含。原值只保存在服务进程内存中，不落盘。
       </div>
 
       {/* 总开关 */}
@@ -913,9 +956,17 @@ export default function RedactionPage({
         </div>
       </section>
 
-      <div className="text-[11.5px] leading-relaxed text-zinc-400">
-        每次脱敏命中都会写入调用日志的 <code className="font-mono">redaction</code> 事件（只记录类型与次数，不记录原值）。
-        完整的「脱敏记录」观测页将在后续版本提供。
+      <div className="flex flex-wrap items-center gap-2 text-[11.5px] leading-relaxed text-zinc-400">
+        <span>
+          每次脱敏命中都会出现在「脱敏记录」页，并写入调用日志的 <code className="font-mono">redaction</code> 事件（只记录类型与次数，不记录原值）。
+        </span>
+        <button
+          type="button"
+          onClick={() => setTab('records')}
+          className="rounded-lg border border-zinc-200 bg-white px-2 py-1 text-[11.5px] text-zinc-600 hover:bg-zinc-50"
+        >
+          查看脱敏记录 →
+        </button>
       </div>
     </div>
   )

@@ -121,6 +121,14 @@ func main() {
 	// Stable HMAC key for placeholders across restarts; both the manager
 	// (preview) and provider service (requests) use the same config folder.
 	redaction.SetKeyPath(filepath.Join(filepath.Dir(configPath), "redaction.key"))
+	// Shared metadata-only records directory. The manager (40080 proxy) and
+	// the provider-service (30080 handlers) append separate daily files here;
+	// the manager's records API reads them all.
+	recordService := redaction.ServiceFreeTier
+	if providerServiceMode {
+		recordService = redaction.ServiceProvider
+	}
+	redaction.ConfigureRecords(filepath.Join(filepath.Dir(configPath), "redaction-records"), recordService)
 
 	cfg := loadConfig(configPath)
 	applyConfig(cfg)
@@ -729,6 +737,7 @@ func registerHTTPRoutes(mux *http.ServeMux, managerInst *manager.Manager, plugin
 	mux.HandleFunc("/api/admin/config/set", loggingMiddleware(requireAuth(managerInst.ConfigSetHandler())))
 	mux.HandleFunc("/api/admin/redaction", loggingMiddleware(requireAuth(managerInst.RedactionHandler())))
 	mux.HandleFunc("/api/admin/redaction/preview", loggingMiddleware(requireAuth(managerInst.RedactionPreviewHandler())))
+	mux.HandleFunc("/api/admin/redaction/records", loggingMiddleware(requireAuth(managerInst.RedactionRecordsHandler())))
 	mux.HandleFunc("/api/admin/stats", loggingMiddleware(requireAuth(managerInst.StatsHandler())))
 	mux.HandleFunc("/api/admin/stats/by-day", loggingMiddleware(requireAuth(managerInst.StatsByDayHandler())))
 	mux.HandleFunc("/api/admin/stats/reset", loggingMiddleware(requireAuth(managerInst.ResetStatsHandler())))

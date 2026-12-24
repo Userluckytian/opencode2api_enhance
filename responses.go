@@ -877,7 +877,7 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 
 	// 选路埋点回流：厂商经 ctx 上的 sink 回写决策快照与尝试链（与 chat_handler 同语义）。
 	if redactionOn {
-		maskedBody, maskedN, rhits, rerr := maskUpstreamBody(upstreamBody)
+		maskedBody, maskedN, rhits, rerr := maskUpstreamBodyFor("/v1/responses", chatReq.Model, upstreamBody)
 		if rerr != nil {
 			callRec.Status = "fail"
 			callRec.ErrMsg = redactionErrorMessage(rerr)

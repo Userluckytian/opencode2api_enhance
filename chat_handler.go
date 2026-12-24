@@ -121,7 +121,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	// 选路埋点回流：厂商在 Chat/ChatStream 内经 ctx 上的 sink 回写决策快照与尝试链；
 	// 调用返回后读出写入 callRec（recordCall 前），供日志视图与离线策略挖掘。
 	if redactionOn {
-		maskedBody, maskedN, rhits, rerr := maskUpstreamBody(upstreamBody)
+		maskedBody, maskedN, rhits, rerr := maskUpstreamBodyFor("/v1/chat/completions", req.Model, upstreamBody)
 		if rerr != nil {
 			callRec.Status = "fail"
 			callRec.ErrMsg = redactionErrorMessage(rerr)

@@ -41,3 +41,16 @@
 - 改为改一项自动保存（与 magpie 一致），不再需要整页保存按钮。
 - 保留首期边界：规则引擎 only；本地 AI 模型与图片 OCR 在页面「怎么找」标注「后续」；完整脱敏记录页后续提供。
 - HTML 预览更新为独立菜单版。
+
+
+## R3：统一可插拔模块 + 40080 接入 + 脱敏记录（2026-12-24）
+
+- `core/redaction` 成为独立可插拔模块：新增 `NewProxy` 透明反代适配器（`proxy.go`）、元数据记录存储/查询（`records.go`）、`SafeErrorMessage`；文档见 `core/redaction/README.md`。
+- 30080：`maskUpstreamBodyFor(endpoint, model, body)` 改用 `redaction.MaskJSONRequest`，三个协议 handler 自动写 `provider` 来源记录。
+- 40080：外部 GPL 引擎改听内部回环端口（公开端口 + 1）；管理器在公开 40080 启动 `redaction.NewProxy` 反代，复用同一配置、HMAC key、还原 writer 与记录；启停/看门狗/状态/模型拉取全部改为内部端口探测，保留旧引擎升级兼容（按 `/healthz` 身份停掉占公开端口的旧引擎）。
+- 脱敏记录：
+  - 共享目录 `config.json` 同目录 `redaction-records/`；manager（free-tier）与 provider-service（provider）各写独立日文件，管理器读取合并。
+  - 只记录元数据 + 占位符 + 首字符/前缀提示 + 长度 + 次数 + 动作/是否拦截；绝不写原值或完整请求文本；保留 30 天 / 100MB。
+  - API：`GET/DELETE /api/admin/redaction/records`（筛选 days/service/kind/q/blocked/limit/offset）。
+  - UI：「隐私脱敏」页新增「脱敏配置 / 脱敏记录」子页，含摘要、按类型筛选、来源筛选、搜索、清空、10 秒轮询。
+- 文档与预览更新：README、docs/API.md、core/redaction/README.md、HTML 预览（新增脱敏记录页签与 40080 覆盖说明）。

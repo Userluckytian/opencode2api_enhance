@@ -32,23 +32,32 @@
 > 现行管理面统一为 `/api/admin/*`（前端由 dist/ 七页 UI 提供）。
 
 
-## 隐私脱敏（供应商服务 30080）
+## 隐私脱敏（统一模块：30080 + 40080）
 
 独立菜单「隐私脱敏」页面对应接口（`requireAuth` 管理鉴权；实现见 `core/manager/redaction.go`，
-引擎见 `core/redaction` + `core/redact`，首期为规则引擎，不含本地 AI 模型与图片 OCR）：
+引擎见 `core/redaction` + `core/redact`，首期为规则引擎，不含本地 AI 模型与图片 OCR；
+40080 使用 `core/redaction.NewProxy` 透明反代，30080 使用 `MaskJSONRequest` + `WrapWriter`，两者共用配置、占位符 HMAC 与记录目录）：
 
 | 路由 | 方法 | 请求 | 说明 |
 | --- | --- | --- | --- |
 | `/api/admin/redaction` | `GET` | — | 返回 `{config, categories, action_kinds, active, engine, scope}`；`categories` 含各细分类型当前生效开关，`action_kinds` 含可按类型设置 Mask/Warn/Block 的类型清单 |
 | `/api/admin/redaction` | `POST` | `redaction.Config` | 校验并写入 `config.json` 的 `redaction` 键；返回最新视图。供应商服务监听同文件，约 3 秒内热生效 |
 | `/api/admin/redaction/preview` | `POST` | `{text, config?}` | 用给定草稿配置（缺省用已保存配置）预览脱敏结果：`{masked, hits, n}`；不记住任何值 |
+| `/api/admin/redaction/records` | `GET` | query: `days`(默认 7，最大 30)、`service`(`provider`/`free-tier`)、`kind`、`q`、`blocked=1`、`limit`、`offset` | 返回 `{items, total, summary, keep_days, keep_bytes}`；记录含时间、来源、端点、模型、命中类型/发现者/动作/次数/占位符/首字符提示，**不含原值** |
+| `/api/admin/redaction/records` | `DELETE` | — | 清空所有脱敏记录（删除 `redaction-records/*.jsonl`） |
 
 请求侧在 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 构造完统一 OpenAI Chat 请求体后脱敏；
 响应侧在最终 `http.ResponseWriter` 上还原（JSON 与 SSE，含跨 chunk 拆分的占位符）。
 命中动作 `block` 返回 400 且不发送上游；脱敏处理失败返回 503（fail closed）。
 `redaction` 配置字段：`enabled`、`secrets`、`personal`、`kinds`、`words`、`words_any_case`、
 `words_whole`、`rules`（`{kind, prefix|regex}`）、`action_secrets`、`action_personal`、`action_words`、
-`actions`（按类型的动作覆盖，`""` 表示显式脱敏，可覆盖组动作）、`allow`、`shape`。原值仅保存在供应商服务进程内存中，不落盘。
+`actions`（按类型的动作覆盖，`""` 表示显式脱敏，可覆盖组动作）、`allow`、`shape`。
+
+40080 的免费层外部引擎监听内部回环端口（公开端口 + 1），公开端口由管理器内的 `redaction.NewProxy` 接管；
+30080 的三个 handler 在请求构造后调用 `redaction.MaskJSONRequest`，响应 writer 用 `redaction.WrapWriter` 还原。
+两个进程各写 `<日期>-<service>.jsonl` 到 `config.json` 同目录的 `redaction-records/`，记录保留 30 天 / 100MB，
+只含元数据、占位符与首字符/前缀提示，不保存原值或完整请求文本；原值只存在于处理进程内存中。
+
 ## 节点导入（管理）
 
 > **2026-12-23 校订**：本节原引用的 `clash_parse.go:ListNodesWithGroup`、

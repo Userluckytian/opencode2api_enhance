@@ -421,6 +421,52 @@ export type RedactionPreview = {
   hits: RedactionHit[]
   n: number
 }
+
+export type RedactionRecordHit = {
+  placeholder?: string
+  kind: string
+  by: string
+  action?: string
+  head?: string
+  len?: number
+  count?: number
+}
+
+export type RedactionRecord = {
+  id: string
+  time: string
+  service?: string
+  endpoint?: string
+  model?: string
+  n: number
+  masked: number
+  warned?: number
+  blocked?: boolean
+  hits?: RedactionRecordHit[]
+}
+
+export type RedactionRecordKindCount = {
+  kind: string
+  count: number
+  requests: number
+}
+
+export type RedactionRecordSummary = {
+  requests: number
+  masked: number
+  warned: number
+  blocked: number
+  by_kind: RedactionRecordKindCount[]
+  by_service?: Record<string, number>
+}
+
+export type RedactionRecordPage = {
+  items: RedactionRecord[]
+  total: number
+  summary: RedactionRecordSummary
+  keep_days: number
+  keep_bytes: number
+}
 /** 免费通道顺序档位 */
 export type ChannelOrder = 'warp_first' | 'key_first'
 
@@ -1298,6 +1344,16 @@ export const api = {
   redactionSave: (cfg: RedactionConfig) => req<RedactionView>('POST', '/redaction', cfg),
   redactionPreview: (text: string, cfg: RedactionConfig) =>
     req<RedactionPreview>('POST', '/redaction/preview', { text, config: cfg }),
+  redactionRecords: (params?: {
+    days?: number
+    limit?: number
+    offset?: number
+    service?: string
+    kind?: string
+    q?: string
+    blocked?: boolean
+  }) => req<RedactionRecordPage>('GET', '/redaction/records', undefined, params),
+  redactionRecordsClear: () => req<{ ok: boolean }>('DELETE', '/redaction/records'),
   // 免费层 Bun sidecar：状态 / 环境检查 / 重启
   // 免费层引擎（40080，opencode2api-win）
   freeTierEngineStatus: () => req<FreeTierEngineStatus>('GET', '/free-tier/status'),
