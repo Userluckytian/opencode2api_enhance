@@ -56,6 +56,9 @@ type ClashRegNode struct {
 	CF     bool   `json:"cf"`
 	Delay  int    `json:"delay"`
 	Alive  bool   `json:"alive"`
+	// Fingerprint 与订阅节点同规则（proxyFingerprint），供 apply 的 selected 勾选；
+	// 未补全到 server 时为空（此时勾选无意义，前端禁用）。
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 // ClashRegSummary 预览汇总。
@@ -82,6 +85,9 @@ type ClashRegApplyRequest struct {
 	UDPOnly             *bool  `json:"udp_only"`
 	Restart             *bool  `json:"restart"`
 	SubscriptionContent string `json:"subscription_content"`
+	// Selected 用户手动勾选的节点指纹（按勾选顺序优先入槽）。
+	// 空 = 自动选源（延迟/过滤/去重）；订阅里已不存在的指纹自动跳过。
+	Selected []string `json:"selected"`
 }
 
 // ClashRegApplySlot apply 响应里的槽位（port/ip/alive）。
@@ -385,8 +391,17 @@ func (m *Manager) ClashRegPreview(rawURL, secret string) ClashRegPreview {
 		for i := range nodes {
 			if sn, ok := byName[nodes[i].Name]; ok && nodes[i].Server == "" {
 				nodes[i].Server = sn.Server
+				nodes[i].Port = sn.Port
+				if nodes[i].Type == "" {
+					nodes[i].Type = sn.Type
+				}
 				nodes[i].IP = clashRegNodeIP(sn)
 				nodes[i].CF = isCloudflareIP(nodes[i].IP) || isCloudflareIP(strings.TrimSpace(sn.Server))
+				// 与订阅节点同一指纹算法，apply.selected 直接回传即可命中。
+				nodes[i].Fingerprint = sn.Fingerprint
+				if nodes[i].Fingerprint == "" {
+					nodes[i].Fingerprint = proxyFingerprint(sn.Name, sn.Type, sn.Server, sn.Port)
+				}
 			}
 		}
 	}
@@ -611,11 +626,59 @@ func clashRegNodeIP(n PoolNode) string {
 	return ""
 }
 
-// selectClashRegNodes 过滤并排序候选节点：
-//   - excludeCF：排除 Cloudflare 段（按订阅里的 server / Clash 里的 ip 判断）；
-//   - udpOnly：只保留支持 UDP 的节点；
-//   - 已知 Clash 延迟的：死节点跳过，delay 非 0 优先、按延迟升序；
-//   - 同 server 去重：第一轮每个 server 只取一个，不够 count 再用剩余节点补。
+// pickSelectedNodes 按用户勾选顺序取节点（指纹优先、名字兜底），行为与
+// selectClashRegNodes 的「同 server 只占一槽」一致：勾选里同服务器的后续项
+// 记为 dup 跳过，订阅里找不到的记为 missing。count<=0 不额外截断。
+func pickSelectedNodes(nodes []PoolNode, fps []string, count int) (picked []PoolNode, dup, missing int) {
+	byFP := make(map[string]PoolNode, len(nodes))
+	byName := make(map[string]PoolNode, len(nodes))
+	for _, n := range nodes {
+		if n.Fingerprint != "" {
+			byFP[n.Fingerprint] = n
+		}
+		if _, ok := byName[n.Name]; !ok {
+			byName[n.Name] = n
+		}
+	}
+	seen := map[string]bool{}
+	usedServer := map[string]bool{}
+	for _, raw := range fps {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			continue
+		}
+		n, ok := byFP[key]
+		if !ok {
+			n, ok = byName[key]
+		}
+		if !ok {
+			missing++
+			continue
+		}
+		if seen[n.Fingerprint] {
+			continue
+		}
+		seen[n.Fingerprint] = true
+		sk := strings.ToLower(strings.TrimSpace(n.Server))
+		if sk != "" && usedServer[sk] {
+			dup++
+			continue
+		}
+		if sk != "" {
+			usedServer[sk] = true
+		}
+		picked = append(picked, n)
+	}
+	// 全量扫描后再截断：每个勾选的缺位/重复都如实计数，超出 count 的尾部
+	// 不会被提前 break 静默吞掉（否则 note 与实选不一致）。
+	if count > 0 && len(picked) > count {
+		picked = picked[:count]
+	}
+	return picked, dup, missing
+}
+
+// selectClashRegNodes 自动选源：过滤 udpOnly/excludeCF、剔除实测不可达、
+// 按延迟升序，同 server 去重：第一轮每个 server 只取一个，不够 count 再用剩余节点补。
 func selectClashRegNodes(nodes []PoolNode, infos map[string]ClashRegNode, count int, excludeCF, udpOnly bool, exclude map[string]bool) []PoolNode {
 	if count <= 0 {
 		return nil
@@ -829,7 +892,32 @@ func (m *Manager) ClashRegApply(req ClashRegApplyRequest) (ClashRegApplyResult, 
 		clashErr = "未提供 Clash 外部控制地址，按订阅顺序选源（无延迟排序）"
 	}
 
-	chosen := selectClashRegNodes(cache.Nodes, infos, count, excludeCF, udpOnly, nil)
+	// 用户勾选 = 白名单（预览表默认勾好前 count 行，用户可剔除如「售后邮箱」
+	// 这类页脚节点）。非空时严格按勾选顺序与范围选源；空 = 自动选源。
+	// 勾选少于槽位数时由农场 i%len 在勾选内循环补满——宁可重复自己选的，
+	// 也不悄悄塞回用户明确不要的。
+	selected := req.Selected
+	if len(selected) == 0 {
+		selected = splitLinesOrCommas(cfg.ClashRegSelected)
+	}
+	var chosen []PoolNode
+	selNote := ""
+	if len(selected) > 0 {
+		var dupSel, missSel int
+		chosen, dupSel, missSel = pickSelectedNodes(cache.Nodes, selected, count)
+		if len(chosen) == 0 {
+			return res, fmt.Errorf("勾选的节点都不在当前订阅里（可能已被订阅刷新移除）；请重新预览并勾选")
+		}
+		selNote = fmt.Sprintf("按勾选使用 %d 个节点", len(chosen))
+		if missSel > 0 {
+			selNote += fmt.Sprintf("（%d 个勾选已不在订阅中，跳过）", missSel)
+		}
+		if dupSel > 0 {
+			selNote += fmt.Sprintf("（%d 个勾选因同服务器去重）", dupSel)
+		}
+	} else {
+		chosen = selectClashRegNodes(cache.Nodes, infos, count, excludeCF, udpOnly, nil)
+	}
 	if len(chosen) == 0 {
 		return res, fmt.Errorf("没有满足条件的节点（已过滤 Cloudflare/UDP 或全部不可达）；可尝试关闭 exclude_cf/udp_only 或换订阅")
 	}
@@ -893,6 +981,10 @@ func (m *Manager) ClashRegApply(req ClashRegApplyRequest) (ClashRegApplyResult, 
 	now := time.Now().Format(time.RFC3339)
 	_ = m.ConfigSet("clash_reg_last_sync", now)
 	_ = m.ConfigSet("clash_reg_warning", "")
+	// 勾选持久化为白名单：巡查换源也只在其中进行（用户明确剔除的页脚节点
+	// 不会被 5 分钟巡查悄悄塞回来）。存 chosen 而非 req.Selected，把
+	// 「跳过缺失/去重」后的实际结果固化，巡查时指纹都已验证存在。
+	_ = m.ConfigSet("clash_reg_selected", strings.Join(fps, "\n"))
 
 	res.Status = "ok"
 	res.Slots = m.clashRegSlotsFromFarm()
@@ -918,6 +1010,9 @@ func (m *Manager) ClashRegApply(req ClashRegApplyRequest) (ClashRegApplyResult, 
 	}
 	if !restartWanted && res.EngineRestarted {
 		res.Note += "（首次接管必须重启引擎才能写入注册源；之后更换节点不会再重启）"
+	}
+	if selNote != "" {
+		res.Note += "；" + selNote
 	}
 	if uniqSrc > 0 && uniqSrc < len(chosen) {
 		res.Note += fmt.Sprintf("；注意：%d 个槽位实际只有 %d 个不同服务器——同服务器注册回来的 /64 高度重复，多余注册会被去重丢弃。建议向 Clash 添加不同供应商/不同地区（不同 ASN）的节点，接管会自动采用",
@@ -1079,7 +1174,29 @@ func (m *Manager) patrolClashReg() {
 		slog.Warn("clash-reg patrol: import failed", "error", ierr)
 		return
 	}
-	chosen := selectClashRegNodes(cache.Nodes, byName, nodeFarmSlots, true, true, badNames)
+	// 白名单语义：apply 勾过选则巡查只从勾选范围内找替补（用户明确剔除的
+	// 页脚节点不会被塞回来）；勾选全部劣化时告警并保持，不越权自动扩选。
+	poolNodes := cache.Nodes
+	whitelist := splitLinesOrCommas(m.loadConfig().ClashRegSelected)
+	if len(whitelist) > 0 {
+		inList := make(map[string]bool, len(whitelist))
+		for _, fp := range whitelist {
+			inList[fp] = true
+		}
+		filtered := make([]PoolNode, 0, len(whitelist))
+		for _, n := range cache.Nodes {
+			if inList[n.Fingerprint] {
+				filtered = append(filtered, n)
+			}
+		}
+		if len(filtered) == 0 {
+			m.setClashRegWarning("勾选的节点都不在当前订阅中（订阅可能已更新），巡查暂停换源；请在 Clash 接管弹窗重新预览并应用")
+			slog.Warn("clash-reg patrol: whitelist empty after subscription refresh", "whitelist", len(whitelist))
+			return
+		}
+		poolNodes = filtered
+	}
+	chosen := selectClashRegNodes(poolNodes, byName, nodeFarmSlots, true, true, badNames)
 	if len(chosen) == 0 {
 		msg := "检测到劣化节点但没有可替换的健康节点，保留当前映射"
 		m.setClashRegWarning(msg)

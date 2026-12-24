@@ -166,6 +166,10 @@ type Config struct {
 	ClashRegLastSync string `json:"clash_reg_last_sync,omitempty"`
 	// ClashRegWarning 最近一次巡查/同步的告警（面板展示，空 = 正常）。
 	ClashRegWarning string `json:"clash_reg_warning,omitempty"`
+	// ClashRegSelected 用户勾选的节点指纹（换行分隔）。空 = 自动选源。
+	// 接管应用与巡查换源都优先在该范围内进行，尊重用户取舍（如剔除
+	// 「售后邮箱」这类页脚节点）；勾选全部劣化时才回退自动选源并告警。
+	ClashRegSelected string `json:"clash_reg_selected,omitempty"`
 	// EngineWarpAutoFallback WARP 池起不来时自动降级为直连（默认开启）。
 	//
 	// 为什么必须有：引擎的 usesWARP() 只看「WARP 池对象是否存在」，不看池里有没有
@@ -398,6 +402,8 @@ func (m *Manager) ConfigGet(key string) (string, error) {
 		return cfg.ClashRegLastSync, nil
 	case "clash_reg_warning":
 		return cfg.ClashRegWarning, nil
+	case "clash_reg_selected":
+		return cfg.ClashRegSelected, nil
 	}
 	return "", fmt.Errorf("unknown config key: %s", key)
 }
@@ -644,6 +650,8 @@ func (m *Manager) ConfigSet(key, value string) error {
 		cfg.ClashRegLastSync = strings.TrimSpace(value)
 	case "clash_reg_warning":
 		cfg.ClashRegWarning = strings.TrimSpace(value)
+	case "clash_reg_selected":
+		cfg.ClashRegSelected = strings.TrimSpace(value)
 	default:
 		return fmt.Errorf("unknown config key: %s", key)
 	}

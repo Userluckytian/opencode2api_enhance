@@ -70,6 +70,9 @@ export default function ClashRegModal({
   const [preview, setPreview] = useState<ClashRegPreview | null>(null)
   const [previewOk, setPreviewOk] = useState(false)
   const [previewErr, setPreviewErr] = useState('')
+  // 勾选的节点指纹（预览默认按选源优先级勾好前 count 行，用户可改）。
+  // 非空 = 白名单：应用与巡查只在其中选；全不勾 = 自动选源。
+  const [checked, setChecked] = useState<Set<string>>(new Set())
 
   const [applying, setApplying] = useState(false)
   const [applyErr, setApplyErr] = useState('')
@@ -118,8 +121,17 @@ export default function ClashRegModal({
       if (r.error) {
         setPreviewOk(false)
         setPreviewErr(r.error)
+        setChecked(new Set())
       } else {
         setPreviewOk(true)
+        // 默认勾选 = 选源优先级前 count 行的有效节点（与后端自动选源结果一致，
+        // 用户看到的默认态就是「不改也能用」；取消勾选即可剔除页脚/不想要的节点）。
+        const n = Math.max(1, Number.parseInt(count, 10) || 8)
+        const auto = (r.nodes || [])
+          .filter((x) => x.fingerprint && !x.cf && (x.udp || x.delay > 0))
+          .slice(0, n)
+          .map((x) => x.fingerprint as string)
+        setChecked(new Set(auto))
       }
     } catch (e) {
       setPreview(null)
@@ -149,6 +161,8 @@ export default function ClashRegModal({
         udp_only: udpOnly,
         restart: true,
         subscription_content: subContent.trim() || undefined,
+        // 勾选非空 = 白名单（按表格顺序）；全不勾 = 交回后端自动选源。
+        selected: checked.size > 0 ? Array.from(checked) : undefined,
       })
       const st = (r.status ?? '').toLowerCase()
       if (st === 'error' || st === 'failed' || st === 'fail') {
@@ -428,6 +442,7 @@ export default function ClashRegModal({
             // 与后端 selectClashRegNodes/preview 同规则排序（旧后端未排序时这里兜底）：
             // 有效（非CF且可用）在前、其中延迟升序，前 12 行 = 即将入槽的候选。
             const isV = (n: ClashRegNode) => !n.cf && (n.udp || n.delay > 0)
+            const countN = Math.max(1, Number.parseInt(count, 10) || 8)
             const sorted = [...preview.nodes].sort((a, b) => {
               const va = isV(a)
               const vb = isV(b)
@@ -443,7 +458,22 @@ export default function ClashRegModal({
               <table className="w-full text-[12px]">
                 <thead className="bg-zinc-50 text-zinc-500">
                   <tr>
-                    <th className="text-left font-medium px-3 py-1.5">名称</th>
+                    <th className="w-8 px-2 py-1.5">
+                      <input
+                        type="checkbox"
+                        className="accent-teal-600"
+                        title="全选/全不选（全不选 = 自动选源）"
+                        checked={sorted.some((x) => x.fingerprint) && sorted.filter((x) => x.fingerprint && checked.has(x.fingerprint)).length >= Math.min(countN, sorted.filter((x) => x.fingerprint).length)}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setChecked(new Set(sorted.filter((x) => x.fingerprint).slice(0, countN).map((x) => x.fingerprint as string)))
+                          } else {
+                            setChecked(new Set())
+                          }
+                        }}
+                      />
+                    </th>
+                    <th className="text-left font-medium px-2 py-1.5">名称</th>
                     <th className="text-left font-medium px-2 py-1.5">类型</th>
                     <th className="text-left font-medium px-2 py-1.5">UDP</th>
                     <th className="text-right font-medium px-2 py-1.5">延迟</th>
@@ -453,7 +483,26 @@ export default function ClashRegModal({
                 <tbody>
                   {sorted.slice(0, 12).map((n, i) => (
                     <tr key={`${n.name}-${i}`} className="border-t border-zinc-100">
-                      <td className="px-3 py-1.5 text-zinc-800 truncate max-w-[260px]" title={`${n.name} · ${n.server}:${n.port}`}>
+                      <td className="px-2 py-1.5 text-center">
+                        <input
+                          type="checkbox"
+                          className="accent-teal-600"
+                          disabled={!n.fingerprint}
+                          title={n.fingerprint ? '勾选纳入接管白名单（取消即排除，巡查也不会再选用）' : '未取到 server，无法勾选'}
+                          checked={!!n.fingerprint && checked.has(n.fingerprint)}
+                          onChange={(e) => {
+                            setChecked((prev) => {
+                              const next = new Set(prev)
+                              const fp = n.fingerprint
+                              if (!fp) return next
+                              if (e.target.checked) next.add(fp)
+                              else next.delete(fp)
+                              return next
+                            })
+                          }}
+                        />
+                      </td>
+                      <td className="px-2 py-1.5 text-zinc-800 truncate max-w-[260px]" title={`${n.name} · ${n.server}:${n.port}`}>
                         <span className={clsx('inline-block w-1.5 h-1.5 rounded-full mr-1.5', n.alive ? 'bg-green-500' : 'bg-zinc-300')} />
                         {n.name || '—'}
                       </td>
@@ -479,7 +528,7 @@ export default function ClashRegModal({
               </table>
               {preview.nodes.length > 12 ? (
                 <div className="px-3 py-1.5 text-[11px] text-zinc-400 bg-zinc-50 border-t border-zinc-100">
-                  前 12 行 = 最优先入槽的候选（有效在前、延迟升序），共 {preview.nodes.length} 个节点
+                  已勾 {checked.size} 个（= 接管白名单，巡查也只在此范围内换源）；前 12 行为最优先候选，共 {preview.nodes.length} 个节点。全不勾 = 交回自动选源
                 </div>
               ) : null}
             </div>

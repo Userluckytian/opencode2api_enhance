@@ -1602,6 +1602,8 @@ export type ClashRegNode = {
   cf: boolean
   delay: number
   alive: boolean
+  /** 与订阅节点同规则指纹；为空表示未补全 server，勾选不可用 */
+  fingerprint?: string
 }
 
 export type ClashRegPreviewSummary = {
@@ -1625,6 +1627,8 @@ export type ClashRegApplyReq = {
   udp_only?: boolean
   restart?: boolean
   subscription_content?: string
+  /** 勾选的节点指纹（顺序即优先级）；空 = 自动选源 */
+  selected?: string[]
 }
 
 export type ClashRegApplyResult = {
