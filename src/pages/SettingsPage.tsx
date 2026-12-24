@@ -4,7 +4,6 @@ import { Globe, Loader2, RefreshCw, Search, Settings, Trash2 } from 'lucide-reac
 import { api, type OrphanProcess } from '../lib/api'
 import type { ConfigView, BinariesInfo } from '../lib/api'
 import type { UpdateInfo } from '../lib/updates'
-import RedactionSettingsCard from '../components/RedactionSettingsCard'
 
 export default function SettingsPage({
   toast,
@@ -267,9 +266,6 @@ export default function SettingsPage({
           <span className="text-[11.5px] text-zinc-400">日志保留上限约束内存环形缓冲。</span>
         </div>
       </section>
-
-      {/* 隐私脱敏（仅供应商服务 30080） */}
-      <RedactionSettingsCard toast={toast} />
 
       {/* 出口代理（全局唯一维护入口） */}
       <section className="bg-white rounded-2xl border border-zinc-200 shadow-sm p-5">

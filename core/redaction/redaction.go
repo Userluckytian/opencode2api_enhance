@@ -75,13 +75,93 @@ func DefaultConfig() Config {
 	return Config{Enabled: false, Secrets: true, Personal: true}
 }
 
+// ActionKind is one value kind that may have its own Mask/Warn/Block action.
+type ActionKind struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Group string `json:"group"` // secret | personal | word
+}
+
+// secretActionKinds are the action rows shown for secrets (mirroring magpie's
+// MASK_SECRET_KINDS). Custom rule kinds are appended from the config.
+var secretActionKinds = []ActionKind{
+	{ID: "API_KEY", Name: "API 密钥", Group: "secret"},
+	{ID: "PRIVATE_KEY", Name: "私钥", Group: "secret"},
+	{ID: "TOKEN", Name: "令牌（Token）", Group: "secret"},
+	{ID: "PASSWORD", Name: "密码", Group: "secret"},
+	{ID: "SECRET", Name: "其他机密", Group: "secret"},
+}
+
+// personalActionKinds are the personal kinds hidden behind "show all kinds"
+// in magpie's settings. They are appended after the secret rows.
+var personalActionKinds = []ActionKind{
+	{ID: "EMAIL", Name: "邮箱", Group: "personal"},
+	{ID: "PHONE", Name: "手机号", Group: "personal"},
+	{ID: "ID_CARD", Name: "身份证号", Group: "personal"},
+	{ID: "BANK_CARD", Name: "银行卡号", Group: "personal"},
+	{ID: "SSN", Name: "社会安全号（SSN）", Group: "personal"},
+	{ID: "PASSPORT", Name: "护照号码", Group: "personal"},
+	{ID: "IBAN", Name: "IBAN", Group: "personal"},
+	{ID: "BIRTHDAY", Name: "生日", Group: "personal"},
+	{ID: "MAC", Name: "MAC 地址", Group: "personal"},
+	{ID: "SERIAL", Name: "序列号", Group: "personal"},
+	{ID: "USCC", Name: "统一社会信用代码", Group: "personal"},
+	{ID: "USERNAME", Name: "用户名", Group: "personal"},
+	{ID: "HOSTNAME", Name: "主机名", Group: "personal"},
+	{ID: "IP", Name: "IP 地址", Group: "personal"},
+	{ID: "BUCKET", Name: "云存储 Bucket", Group: "personal"},
+}
+
+func actionKindsFor(cfg Config) []ActionKind {
+	out := make([]ActionKind, 0, len(secretActionKinds)+len(personalActionKinds)+len(cfg.Rules)+1)
+	seen := map[string]bool{}
+	add := func(k ActionKind) {
+		if k.ID == "" || seen[k.ID] {
+			return
+		}
+		seen[k.ID] = true
+		out = append(out, k)
+	}
+	for _, k := range secretActionKinds {
+		add(k)
+	}
+	for _, r := range cfg.Rules {
+		kind := redact.RuleKind(r.Kind)
+		add(ActionKind{ID: kind, Name: kind, Group: "secret"})
+	}
+	if len(cfg.Words) > 0 {
+		add(ActionKind{ID: "TERM", Name: "自定义词", Group: "word"})
+	}
+	for _, k := range personalActionKinds {
+		add(k)
+	}
+	// Keep any explicit per-kind choice whose kind the lists above don't name,
+	// so it stays visible and can be undone (as magpie does).
+	extra := make([]string, 0, len(cfg.Actions))
+	for k := range cfg.Actions {
+		if k != "" && !seen[k] {
+			extra = append(extra, k)
+		}
+	}
+	sort.Strings(extra)
+	for _, k := range extra {
+		g, name := "secret", k
+		if k == "TERM" {
+			g, name = "word", "自定义词"
+		}
+		add(ActionKind{ID: k, Name: name, Group: g})
+	}
+	return out
+}
+
 // View is GET /api/admin/redaction's response.
 type View struct {
-	Config     Config     `json:"config"`
-	Categories []Category `json:"categories"`
-	Active     bool       `json:"active"`
-	Engine     string     `json:"engine"`
-	Scope      string     `json:"scope"`
+	Config      Config       `json:"config"`
+	Categories  []Category   `json:"categories"`
+	Active      bool         `json:"active"`
+	Engine      string       `json:"engine"`
+	Scope       string       `json:"scope"`
+	ActionKinds []ActionKind `json:"action_kinds"`
 }
 
 // Hit is one masked value summary (no raw value is ever present).
@@ -299,11 +379,12 @@ func CategoriesView(cfg Config) []Category {
 // ViewOf builds the Settings API view for cfg.
 func ViewOf(cfg Config) View {
 	return View{
-		Config:     cloneConfig(&cfg),
-		Categories: CategoriesView(cfg),
-		Active:     cfg.Enabled,
-		Engine:     "rules",
-		Scope:      "仅作用于供应商服务（30080）；免费层引擎（40080）不在本进程内，暂不覆盖。",
+		Config:      cloneConfig(&cfg),
+		Categories:  CategoriesView(cfg),
+		Active:      cfg.Enabled,
+		Engine:      "rules",
+		Scope:       "仅作用于供应商服务（30080）；免费层引擎（40080）不在本进程内，暂不覆盖。",
+		ActionKinds: actionKindsFor(cfg),
 	}
 }
 

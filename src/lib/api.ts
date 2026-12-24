@@ -391,9 +391,16 @@ export type RedactionCategory = {
   on: boolean
 }
 
+export type RedactionActionKind = {
+  id: string
+  name: string
+  group: 'secret' | 'personal' | 'word'
+}
+
 export type RedactionView = {
   config: RedactionConfig
   categories: RedactionCategory[]
+  action_kinds?: RedactionActionKind[]
   active: boolean
   engine: string
   scope: string

@@ -34,12 +34,12 @@
 
 ## 隐私脱敏（供应商服务 30080）
 
-设置页「设置 → 隐私脱敏」对应接口（`requireAuth` 管理鉴权；实现见 `core/manager/redaction.go`，
+独立菜单「隐私脱敏」页面对应接口（`requireAuth` 管理鉴权；实现见 `core/manager/redaction.go`，
 引擎见 `core/redaction` + `core/redact`，首期为规则引擎，不含本地 AI 模型与图片 OCR）：
 
 | 路由 | 方法 | 请求 | 说明 |
 | --- | --- | --- | --- |
-| `/api/admin/redaction` | `GET` | — | 返回 `{config, categories, active, engine, scope}`；`categories` 含各细分类型当前生效开关 |
+| `/api/admin/redaction` | `GET` | — | 返回 `{config, categories, action_kinds, active, engine, scope}`；`categories` 含各细分类型当前生效开关，`action_kinds` 含可按类型设置 Mask/Warn/Block 的类型清单 |
 | `/api/admin/redaction` | `POST` | `redaction.Config` | 校验并写入 `config.json` 的 `redaction` 键；返回最新视图。供应商服务监听同文件，约 3 秒内热生效 |
 | `/api/admin/redaction/preview` | `POST` | `{text, config?}` | 用给定草稿配置（缺省用已保存配置）预览脱敏结果：`{masked, hits, n}`；不记住任何值 |
 
@@ -48,7 +48,7 @@
 命中动作 `block` 返回 400 且不发送上游；脱敏处理失败返回 503（fail closed）。
 `redaction` 配置字段：`enabled`、`secrets`、`personal`、`kinds`、`words`、`words_any_case`、
 `words_whole`、`rules`（`{kind, prefix|regex}`）、`action_secrets`、`action_personal`、`action_words`、
-`actions`、`allow`、`shape`。原值仅保存在供应商服务进程内存中，不落盘。
+`actions`（按类型的动作覆盖，`""` 表示显式脱敏，可覆盖组动作）、`allow`、`shape`。原值仅保存在供应商服务进程内存中，不落盘。
 ## 节点导入（管理）
 
 > **2026-12-23 校订**：本节原引用的 `clash_parse.go:ListNodesWithGroup`、
