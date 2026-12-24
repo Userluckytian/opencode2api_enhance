@@ -193,7 +193,7 @@ func (m *Manager) FreeTierModels(ctx context.Context) FreeTierModelsView {
 
 	// 2) 拉 /v1/models（当前暴露 = 可用）。
 	shown := map[string]FreeTierModel{}
-	base := fmt.Sprintf("http://127.0.0.1:%d", m.managerGatewayPort())
+	base := fmt.Sprintf("http://127.0.0.1:%d", m.engineBackendPort())
 	if data, err := fetchEngineModels(ctx, base, effectiveGatewayKey(cfg)); err != nil {
 		out.Error = err.Error()
 	} else {

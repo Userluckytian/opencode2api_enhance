@@ -8,7 +8,10 @@
 // 本结构只剩「自定义源 + 插件供应商」与全局行为开关。
 package main
 
-import "github.com/6Kmfi6HP/opencode2api/core/manager"
+import (
+	"github.com/6Kmfi6HP/opencode2api/core/manager"
+	"github.com/6Kmfi6HP/opencode2api/core/redaction"
+)
 
 // AppConfig 根进程配置。
 type AppConfig struct {
@@ -27,6 +30,8 @@ type AppConfig struct {
 	Routing RoutingCfg `json:"routing,omitempty"`
 	// AutoModel auto 虚拟模型配置。
 	AutoModel *manager.AutoModelCfg `json:"auto_model,omitempty"`
+	// Redaction 隐私脱敏设置（统一模块：供应商服务（默认 30080，可配置为 50080 等）与免费层网关 40080 共用）。
+	Redaction *redaction.Config `json:"redaction,omitempty"`
 }
 
 // ProviderCfg 单个 provider 条目（配置驱动）。

@@ -37,6 +37,8 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
+	w, finishRedaction, redactionOn := setupRedaction(w)
+	defer finishRedaction()
 	auth := extractUpstreamAuth(r)
 	body, err := io.ReadAll(io.LimitReader(r.Body, 10*1024*1024))
 	if err != nil {
@@ -45,7 +47,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cnt := requestCount.Add(1)
-	slog.Debug("chat completion request body", "count", cnt, "body", string(body))
+	slog.Debug("chat completion request body", "count", cnt, "body_len", len(body))
 
 	var req OpenAIRequest
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -118,6 +120,20 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	// 选路埋点回流：厂商在 Chat/ChatStream 内经 ctx 上的 sink 回写决策快照与尝试链；
 	// 调用返回后读出写入 callRec（recordCall 前），供日志视图与离线策略挖掘。
+	if redactionOn {
+		maskedBody, maskedN, rhits, rerr := maskUpstreamBodyFor("/v1/chat/completions", req.Model, upstreamBody)
+		if rerr != nil {
+			callRec.Status = "fail"
+			callRec.ErrMsg = redactionErrorMessage(rerr)
+			callRec.DurationMS = time.Since(startTime).Milliseconds()
+			recordCall(callRec)
+			writeRedactionError(w, rerr, "chat")
+			return
+		}
+		upstreamBody = maskedBody
+		redactionCallEvent(&callRec, maskedN, rhits)
+	}
+
 	instSink := contract.NewInstrumentSink()
 	callCtx = contract.WithInstrumentSink(callCtx, instSink)
 	if r.Header.Get("X-Oc2a-Probe") == "1" && isLoopbackRequest(r) {

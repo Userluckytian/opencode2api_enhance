@@ -50,6 +50,7 @@ UI 参照 Windsurf Account Manager 的浅色官网风格：无边框窗口 + 自
 
 - **OpenCode 免费层（40080）**：托管 opencode2api 引擎（独立子进程 + 看门狗），面板含 WARP 出口池（活跃/冷却计数、一键重试）、WARP 注册节点池（导入 Clash 订阅 → 本地端口，兼容 block / flow 两种 YAML 风格）、免费模型清单、接入信息（地址 + API Key 一键复制）、启停 / 重启（异步模式避免前端转圈 95 秒）。v2.0.9 起免费层只有匿名通道，不再需要 zen / go key。**本机没有公网 IPv6 时**：节点池会自动挑第一个 UDP 节点做 WARP 握手中继（`warp.socks_udp`），否则握手包发不出去
 - **自定义模型源（30080）**：自带 API Key 接入第三方供应商（**OpenAI 兼容 / Anthropic / OpenAI Responses / Gemini** 四协议，多源并存），多 Key 池支持**轮询 / 错误转移**——429 自动冷却、401/403 自动禁用换 Key；保存即热生效、模型清单磁盘缓存；模型带 `源ID/` 前缀进入统一 `/v1/models`，详见 [指南](docs/CUSTOM-MODELS.md)
+- **隐私脱敏（统一模块，覆盖供应商服务 + 40080）**：独立可插拔模块 `core/redaction` 同时接入供应商服务（自定义源 / 插件，默认 30080，可配置为 50080 等）与免费层网关（40080）：透明反代场景直接套 `NewProxy`，自有 handler 用 `MaskJSONRequest` + `WrapWriter`。免费层外部引擎改听内部回环端口，由管理器在公开 40080 上套同一脱敏反代，因此两个端口共享同一配置、规则、占位符还原（JSON / SSE / 工具调用参数）与记录。左侧「隐私脱敏」页面按 magpie 结构分为「怎么找 / 要遮什么 / 发现敏感值时 / 试一试」并带「脱敏记录」子页；支持按具体类型 Mask/Warn/Block、白名单、形变假密钥、词/规则列表、预览、自动保存。记录只存类型/占位符/提示与次数，不写原值（模型/端点落盘前经 Scrub 脱敏），按文件名日期保留 30 天 / 100MB，清空只删本模块命名的记录文件；40080 脱敏开启时请求体上限 10MB（超 413）、压缩或非 JSON 请求体返回 415（fail closed），block 错误只含类型与长度；本地模型与图片 OCR 列入后续阶段。**参考源**：[magpie（yetone/magpie）](https://github.com/yetone/magpie)（MIT）——设置结构参考其 Privacy & Security，规则核心来自其 `internal/redact`（见 `core/redact/README.md` 与 `LICENSE`）。
 - **插件供应商**：`provider.json` 契约 + 子进程托管，统一启停、配置、日志与模型刷新，详见 [插件能力](docs/PLUGIN-CAPABILITIES.md)
 - **调用日志**：供应商 JSONL 与引擎 stdout 事件合并，按天 / 供应商 / 关键词筛选；逐条显示 WARP / 匿名通道徽标、上游真实 model、错误大类
 - **Token 统计**：按天 / 模型聚合用量，重置统计；诊断页另有「通道分析」（WARP 匿名 vs 其它通道的请求数、成功率与占比，以引擎记录为分母）
@@ -185,7 +186,7 @@ npm run tauri:dev
 │  Go core 管理器（main 包 + core/manager）              │
 │  引擎托管 / 供应商服务 / 日志 / 统计 / 配置 / 诊断      │
 └───────┬───────────────────────────────┬──────────────┘
-        │ 子进程：40080                 │ 子进程：30080
+        │ 公开 40080 → 反代 → 内部     │ 子进程：30080
 ┌───────▼──────────────┐      ┌─────────▼─────────────┐
 │ opencode2api 引擎     │      │ 供应商服务             │
 │ 免费层 → OpenCode 上游 │      │ 自定义源 + 插件供应商  │
@@ -194,7 +195,7 @@ npm run tauri:dev
 
 - **Tauri 壳**：只做窗口/托盘/内嵌二进制释放/拉起 core 管理器（`src-tauri/src/lib.rs`），管理职责全部在 Go core；headless 端（Docker/Web）不依赖壳，同一 core 直接监听 HTTP 提供完整管理 UI
 - **Go core**：一份实现服务所有端（桌面 exe / Web 浏览器 / Docker），经 `/api/admin/*` HTTP 暴露；协议转换（OpenAI/Anthropic/Responses）在 `core/protocol` 与 `core/contract`
-- **三端口**：40000 控制面（不代理推理）、40080 免费层引擎（外部独立进程，GPL 隔离）、30080 供应商服务（自定义源 + 插件）
+- **三端口**：40000 控制面、40080 免费层网关（管理器内的统一脱敏反代 → 外部独立引擎内部端口，GPL 隔离）、30080 供应商服务（自定义源 + 插件，handler 内直接调用同一脱敏模块）
 - **环境隔离**：正式版 / dev（tauri dev）/ 便携测试（portable.txt）/ Docker 各自独立数据目录与**端口槽位**（40000 起每环境一段），互不干扰
 - **端口配置化**：来源优先级 环境变量 > config.json（gateway_port/provider_port/instance_base_port/probe_*_port）> 编译默认
 

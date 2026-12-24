@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
-import { Zap, Settings, BarChart3, ScrollText, Plug, Sparkles, Stethoscope } from 'lucide-react'
+import { Zap, Settings, BarChart3, ScrollText, Plug, Sparkles, Stethoscope, ShieldCheck } from 'lucide-react'
 import { api } from './lib/api'
 import { useUpdateCheck } from './lib/updates'
 import { nativeUpdateSupported } from './lib/nativeUpdate'
@@ -14,8 +14,9 @@ import SettingsPage from './pages/SettingsPage'
 import StatsPage from './pages/StatsPage'
 import LogsPage from './pages/LogsPage'
 import DiagPage from './pages/DiagPage'
+import RedactionPage from './pages/RedactionPage'
 
-type Tab = 'opencode' | 'custom' | 'stats' | 'logs' | 'diag' | 'settings'
+type Tab = 'opencode' | 'custom' | 'stats' | 'logs' | 'diag' | 'redaction' | 'settings'
 
 // 导航顺序：OpenCode 在第一位；Kilo 页已于 2026-11-16 移除。
 const NAV: { id: Tab; label: string; icon: typeof Zap }[] = [
@@ -24,6 +25,7 @@ const NAV: { id: Tab; label: string; icon: typeof Zap }[] = [
   { id: 'stats', label: '统计', icon: BarChart3 },
   { id: 'logs', label: '日志', icon: ScrollText },
   { id: 'diag', label: '诊断', icon: Stethoscope },
+  { id: 'redaction', label: '隐私脱敏', icon: ShieldCheck },
   { id: 'settings', label: '设置', icon: Settings },
 ]
 
@@ -289,6 +291,7 @@ export default function App() {
           {tab === 'stats' && <StatsPage toast={showToast} />}
           {tab === 'logs' && <LogsPage toast={showToast} />}
           {tab === 'diag' && <DiagPage toast={showToast} />}
+          {tab === 'redaction' && <RedactionPage toast={showToast} />}
           {tab === 'settings' && (
             <SettingsPage
               toast={showToast}

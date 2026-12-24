@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/6Kmfi6HP/opencode2api/core/manager"
+	"github.com/6Kmfi6HP/opencode2api/core/redaction"
 )
 
 // 全局热变量（applyConfig 原子写、请求路径原子读）。
@@ -104,6 +105,8 @@ func applyConfig(cfg AppConfig) {
 	routingCfg = cfg.Routing
 	setAutoConfig(cfg.AutoModel)
 	configMu.Unlock()
+
+	redaction.SetConfig(cfg.Redaction)
 
 	if globalAgg != nil {
 		rebuildVendors()
