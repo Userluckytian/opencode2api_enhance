@@ -169,6 +169,11 @@ export default function ClashRegModal({
         `Clash 接管已应用：导入 ${r.imported} 个节点${r.engine_restarted ? '，引擎已重启' : ''}`,
         true,
       )
+      // 后端 note 里的「槽位 ≠ 唯一服务器」警示必须让用户看到（重复水源是
+      // 水位不涨的隐形原因），单独一条红 toast，不淹没在成功提示里。
+      if (r.note && r.note.includes('注意')) {
+        toast(r.note.slice(r.note.indexOf('注意')), false)
+      }
       setApplying(false)
       onApplied?.()
       onClose()

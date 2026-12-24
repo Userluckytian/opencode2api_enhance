@@ -807,6 +807,22 @@ func (m *Manager) ClashRegApply(req ClashRegApplyRequest) (ClashRegApplyResult, 
 	if len(chosen) == 0 {
 		return res, fmt.Errorf("没有满足条件的节点（已过滤 Cloudflare/UDP 或全部不可达）；可尝试关闭 exclude_cf/udp_only 或换订阅")
 	}
+	// 唯一源上报：槽位由农场循环填满（preferredSlotNodes 的 i%len 设计，空槽会让
+	// 注册请求直接失败，比重复更糟），但同 server 的槽位注册回来的 /64 高度重复——
+	// 这是「注册成功却不见出口」的隐形原因，必须在面板说破而不是显示 8 槽全绿。
+	// 归一化：server 是 IP 字面量用 IP，域名小写；空值不计。
+	uniq := map[string]bool{}
+	for _, n := range chosen {
+		key := strings.ToLower(strings.TrimSpace(n.Server))
+		if key == "" {
+			continue
+		}
+		if addr, perr := netip.ParseAddr(strings.Trim(key, "[]")); perr == nil {
+			key = addr.Unmap().String()
+		}
+		uniq[key] = true
+	}
+	uniqSrc := len(uniq)
 	fps := make([]string, 0, len(chosen))
 	for _, n := range chosen {
 		fps = append(fps, n.Fingerprint)
@@ -876,6 +892,12 @@ func (m *Manager) ClashRegApply(req ClashRegApplyRequest) (ClashRegApplyResult, 
 	}
 	if !restartWanted && res.EngineRestarted {
 		res.Note += "（首次接管必须重启引擎才能写入注册源；之后更换节点不会再重启）"
+	}
+	if uniqSrc > 0 && uniqSrc < len(chosen) {
+		res.Note += fmt.Sprintf("；注意：%d 个槽位实际只有 %d 个不同服务器——同服务器注册回来的 /64 高度重复，多余注册会被去重丢弃。建议向 Clash 添加不同供应商/不同地区（不同 ASN）的节点，接管会自动采用",
+			len(chosen), uniqSrc)
+	} else if uniqSrc > 0 {
+		res.Note += fmt.Sprintf("；%d 个槽位全部来自不同服务器", len(chosen))
 	}
 	if clashErr != "" && source != "pasted" {
 		res.Note += "；" + clashErr
