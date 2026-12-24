@@ -396,24 +396,39 @@ export default function RedactionPage({
   const [preview, setPreview] = useState<RedactionPreview | null>(null)
 
   const saveSeq = useRef(0)
+  const saveChain = useRef<Promise<void>>(Promise.resolve())
+  const loadSeq = useRef(0)
+  const previewSeq = useRef(0)
+  const cfgRef = useRef<RedactionConfig | null>(null)
+  const categoriesRef = useRef<RedactionCategory[]>([])
+  const lastSavedView = useRef<RedactionView | null>(null)
 
   const applyView = (v: RedactionView) => {
+    const cats = v.categories ?? []
+    cfgRef.current = v.config
+    lastSavedView.current = v
     setCfg(v.config)
-    setCategories(v.categories ?? [])
+    categoriesRef.current = cats
+    setCategories(cats)
     setActionKinds(v.action_kinds ?? [])
     setScope(v.scope ?? '')
     setLoadError('')
   }
 
   const load = async () => {
+    const id = ++loadSeq.current
+    const saveAtStart = saveSeq.current
     setLoading(true)
     try {
       const v = await api.redactionGet()
+      // Drop stale responses, and never overwrite a save started after load began.
+      if (id !== loadSeq.current || saveAtStart !== saveSeq.current) return
       applyView(v)
     } catch (e) {
+      if (id !== loadSeq.current) return
       setLoadError((e as Error).message)
     } finally {
-      setLoading(false)
+      if (id === loadSeq.current) setLoading(false)
     }
   }
 
@@ -421,39 +436,50 @@ export default function RedactionPage({
     void load()
   }, [])
 
-  const save = async (next: RedactionConfig) => {
+  // Serialize writes on a promise chain so requests land on the server in the
+  // exact order the user made them. Optimistic state is computed from cfgRef so
+  // rapid consecutive edits never read a stale render closure.
+  const save = (next: RedactionConfig) => {
     const seq = ++saveSeq.current
-    setSaving(true)
+    cfgRef.current = next
     setCfg(next)
-    try {
-      const v = await api.redactionSave(next)
-      if (seq !== saveSeq.current) return
-      applyView(v)
-      setSavedAt(Date.now())
-    } catch (e) {
-      toast('保存失败：' + (e as Error).message, false)
+    setSaving(true)
+    const run = async () => {
       try {
-        const v = await api.redactionGet()
+        const v = await api.redactionSave(next)
+        // Remember what is now on disk even when a newer write is still queued.
+        lastSavedView.current = v
+        if (seq !== saveSeq.current) return
         applyView(v)
-      } catch {
-        /* ignore */
+        setSavedAt(Date.now())
+      } catch (e) {
+        if (seq !== saveSeq.current) return
+        toast('保存失败：' + (e as Error).message, false)
+        if (lastSavedView.current) applyView(lastSavedView.current)
+      } finally {
+        if (seq === saveSeq.current) setSaving(false)
       }
-    } finally {
-      if (seq === saveSeq.current) setSaving(false)
     }
+    saveChain.current = saveChain.current.then(run, run)
   }
 
   const patch = (p: Partial<RedactionConfig>) => {
-    if (!cfg) return
-    void save({ ...cfg, ...p })
+    const cur = cfgRef.current
+    if (!cur) return
+    void save({ ...cur, ...p })
   }
 
   const toggleCategory = (id: string, on: boolean) => {
-    if (!cfg) return
+    const cur = cfgRef.current
+    if (!cur) return
+    // Compute from the ref so rapid toggles on different categories before a
+    // re-render never read a stale categories closure and undo each other.
+    const nextCats = categoriesRef.current.map((c) => (c.id === id ? { ...c, on } : c))
+    categoriesRef.current = nextCats
+    setCategories(nextCats)
     const kinds: Record<string, boolean> = {}
-    for (const c of categories) kinds[c.id] = c.id === id ? on : c.on
-    setCategories((prev) => prev.map((c) => (c.id === id ? { ...c, on } : c)))
-    void save({ ...cfg, kinds })
+    for (const c of nextCats) kinds[c.id] = c.id === id ? on : c.on
+    void save({ ...cur, kinds })
   }
 
   if (loading) {
@@ -489,10 +515,10 @@ export default function RedactionPage({
   const maskingOn = cfg.enabled
   const norm = normalizeAction
 
-  const groupAction = (group: ActionKindGroup): Act => {
-    if (group === 'secret') return norm(cfg.action_secrets)
-    if (group === 'personal') return norm(cfg.action_personal)
-    return norm(cfg.action_words)
+  const groupAction = (group: ActionKindGroup, c: RedactionConfig = cfg): Act => {
+    if (group === 'secret') return norm(c.action_secrets)
+    if (group === 'personal') return norm(c.action_personal)
+    return norm(c.action_words)
   }
 
   const actionOf = (k: RedactionActionKind): Act => {
@@ -502,10 +528,11 @@ export default function RedactionPage({
   }
 
   const setKindAction = (k: RedactionActionKind, v: Act) => {
-    const acts = { ...(cfg.actions ?? {}) }
-    if (v === groupAction(k.group)) delete acts[k.id]
+    const cur = cfgRef.current ?? cfg
+    const acts = { ...(cur.actions ?? {}) }
+    if (v === groupAction(k.group, cur)) delete acts[k.id]
     else acts[k.id] = v
-    void save({ ...cfg, actions: Object.keys(acts).length ? acts : undefined })
+    void save({ ...cur, actions: Object.keys(acts).length ? acts : undefined })
   }
 
   const explicitKinds = new Set(Object.keys(cfg.actions ?? {}))
@@ -570,14 +597,17 @@ export default function RedactionPage({
       toast('先输入一段要预览的文字', false)
       return
     }
+    const id = ++previewSeq.current
     setPreviewing(true)
     try {
-      const r = await api.redactionPreview(previewText, cfg)
+      const r = await api.redactionPreview(previewText, cfgRef.current ?? cfg)
+      if (id !== previewSeq.current) return
       setPreview(r)
     } catch (e) {
+      if (id !== previewSeq.current) return
       toast('预览失败：' + (e as Error).message, false)
     } finally {
-      setPreviewing(false)
+      if (id === previewSeq.current) setPreviewing(false)
     }
   }
 

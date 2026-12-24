@@ -30,7 +30,7 @@ type AppConfig struct {
 	Routing RoutingCfg `json:"routing,omitempty"`
 	// AutoModel auto 虚拟模型配置。
 	AutoModel *manager.AutoModelCfg `json:"auto_model,omitempty"`
-	// Redaction 隐私脱敏设置（仅供应商服务 30080 生效）。
+	// Redaction 隐私脱敏设置（统一模块：供应商服务（默认 30080，可配置为 50080 等）与免费层网关 40080 共用）。
 	Redaction *redaction.Config `json:"redaction,omitempty"`
 }
 

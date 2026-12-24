@@ -9,6 +9,19 @@ const KIND_LABEL: Record<string, string> = {
   TOKEN: '令牌',
   PASSWORD: '密码',
   SECRET: '其他机密',
+  SEED_PHRASE: '助记词',
+  WALLET_KEY: '钱包私钥',
+  BIP32_KEY: 'BIP32 扩展密钥',
+  WIF_KEY: 'WIF 私钥',
+  SOLANA_KEY: 'Solana 私钥',
+  SOLANA_KEYPAIR: 'Solana 密钥对',
+  SUI_KEY: 'Sui 私钥',
+  NEAR_KEY: 'NEAR 私钥',
+  APTOS_KEY: 'Aptos 私钥',
+  STELLAR_KEY: 'Stellar 密钥',
+  ZCASH_KEY: 'Zcash 私钥',
+  AGE_KEY: 'age 密钥',
+  NOSTR_KEY: 'Nostr 密钥',
   EMAIL: '邮箱',
   PHONE: '手机号',
   ID_CARD: '身份证号',
@@ -30,6 +43,8 @@ const KIND_LABEL: Record<string, string> = {
 
 const KIND_OPTIONS = [
   'API_KEY', 'PRIVATE_KEY', 'TOKEN', 'PASSWORD', 'SECRET',
+  'SEED_PHRASE', 'WALLET_KEY', 'BIP32_KEY', 'WIF_KEY', 'SOLANA_KEY', 'SOLANA_KEYPAIR',
+  'SUI_KEY', 'NEAR_KEY', 'APTOS_KEY', 'STELLAR_KEY', 'ZCASH_KEY', 'AGE_KEY', 'NOSTR_KEY',
   'EMAIL', 'PHONE', 'ID_CARD', 'BANK_CARD', 'SSN', 'PASSPORT', 'IBAN',
   'BIRTHDAY', 'MAC', 'SERIAL', 'USCC', 'USERNAME', 'HOSTNAME', 'IP', 'BUCKET', 'TERM',
 ]
@@ -174,10 +189,11 @@ export default function RedactionRecords({
       </div>
 
       {/* 摘要 */}
+      <div className="text-[11px] text-zinc-400 -mb-2">以下统计为当前筛选范围内的汇总（分页前）</div>
       <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
         {[
           { label: '脱敏请求', value: summary?.requests ?? 0, tone: 'text-zinc-900' },
-          { label: '已脱敏处数', value: summary?.masked ?? 0, tone: 'text-teal-700' },
+          { label: '已脱敏处数（不含提醒/拦截）', value: summary?.masked ?? 0, tone: 'text-teal-700' },
           { label: '仅提醒', value: summary?.warned ?? 0, tone: 'text-amber-700' },
           { label: '已拦截请求', value: summary?.blocked ?? 0, tone: 'text-red-700' },
         ].map((c) => (
@@ -217,7 +233,7 @@ export default function RedactionRecords({
             onChange={(e) => setDays(Number(e.target.value))}
             className="px-2.5 py-1.5 rounded-lg border border-zinc-200 text-[12.5px] bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/30"
           >
-            <option value={1}>最近 24 小时</option>
+            <option value={1}>最近 1 天</option>
             <option value={7}>最近 7 天</option>
             <option value={30}>最近 30 天</option>
           </select>

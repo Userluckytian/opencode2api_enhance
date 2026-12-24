@@ -176,7 +176,7 @@ type Hit struct {
 }
 
 // BlockedError means a value's action is "block": the request must not leave.
-// Its message carries only the kind and a hint, never the value.
+// Its message carries only the kind and length, never the value or its prefix.
 type BlockedError struct {
 	Kind string
 	Head string
@@ -184,9 +184,8 @@ type BlockedError struct {
 }
 
 func (e *BlockedError) Error() string {
-	if e.Head != "" {
-		return fmt.Sprintf("redaction blocked a %s value (%s…, %d characters)", e.Kind, e.Head, e.Len)
-	}
+	// Never include Head: error strings end up in call logs and may reach
+	// callers. Kind and length are enough to identify what was held back.
 	return fmt.Sprintf("redaction blocked a %s value (%d characters)", e.Kind, e.Len)
 }
 
@@ -536,16 +535,12 @@ func IsBlocked(err error) bool {
 }
 
 // SafeErrorMessage returns a user-facing explanation that names only the
-// kind and a short hint, never the masked value. Shared by protocol handlers
+// kind and the value length, never the masked value or its prefix. Shared by protocol handlers
 // and the transparent proxy adapter.
 func SafeErrorMessage(err error) string {
 	var b *BlockedError
 	if errors.As(err, &b) {
-		hint := b.Kind
-		if b.Head != "" {
-			hint += fmt.Sprintf("（%s…，%d 字符）", b.Head, b.Len)
-		}
-		return "请求被隐私脱敏拦截：命中 " + hint + "，未发送到上游。"
+		return fmt.Sprintf("请求被隐私脱敏拦截：命中 %s 类型敏感值（%d 字符），未发送到上游。", b.Kind, b.Len)
 	}
 	return "隐私脱敏处理失败，请求未发送到上游。"
 }

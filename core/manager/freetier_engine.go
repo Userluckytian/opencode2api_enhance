@@ -112,7 +112,8 @@ type freeTierEngine struct {
 	lastErr     string
 	warpCooling int
 	// proxy 是公开网关端口（40080）上的脱敏反代；外部引擎监听内部端口。
-	proxy *engineProxy
+	proxyMu sync.Mutex // 串行化 start/stopEngineProxy 全周期；锁顺序 proxyMu → mu
+	proxy   *engineProxy
 	// restarting / restartAt 标记「重启流程进行中」，供状态接口对外暴露。
 	restarting bool
 	restartAt  time.Time
@@ -292,7 +293,7 @@ func (m *Manager) buildEngineConfigBytes() ([]byte, error) {
 	}
 
 	// 外部 GPL 引擎监听内部回环端口；公开端口（40080）由本进程的脱敏反代
-	// 接管（freetier_proxy.go），这样 40080 与 30080 走同一个 redaction 模块。
+	// 接管（freetier_proxy.go），这样 40080 与供应商服务（默认 30080，可配置）走同一个 redaction 模块。
 	port := m.engineBackendPort()
 	// WARP 出口池大小：用户目标值受当前可用注册源数量约束，但**不回写**
 	// config。旧实现把 clamp 结果写回 engine_warp_pool_size，导致节点变多后
@@ -428,14 +429,11 @@ func (m *Manager) StartFreeTierEngine(runner Runner) error {
 
 	// 升级兼容：旧版本把外部引擎直接绑在公开端口（40080）。若它还在跑，
 	// 先按 /healthz 身份确认并停掉，脱敏反代才能接管公开端口。
-	if !m.engineProxyRunning() && probePort(publicPort, 300*time.Millisecond) {
-		if pid, ok := m.enginePidByPort(publicPort); ok {
-			slog.Warn("legacy free-tier engine holds the public port; stopping it", "port", publicPort, "pid", pid)
-			if err := m.stopEngineByPort(publicPort, pid, runner); err != nil {
-				msg := fmt.Sprintf("公开端口 %d 被旧引擎占用且无法停止: %v", publicPort, err)
-				setState("failed", msg, -1)
-				return fmt.Errorf("%s", msg)
-			}
+	if !m.engineProxyRunning() {
+		if _, err := m.stopLegacyPublicEngine(publicPort, runner); err != nil {
+			msg := fmt.Sprintf("公开端口 %d 被旧引擎占用且无法停止: %v", publicPort, err)
+			setState("failed", msg, -1)
+			return fmt.Errorf("%s", msg)
 		}
 	}
 
@@ -457,7 +455,7 @@ func (m *Manager) StartFreeTierEngine(runner Runner) error {
 	applied, appliedOK := m.readEngineApplied()
 	switch decideEngineStart(portAlive, ownerPID, applied, appliedOK, desiredFP) {
 	case engineReuseRunning:
-		if err := m.startEngineProxy(); err != nil {
+		if err := m.startEngineProxyWithRunner(runner); err != nil {
 			setState("failed", err.Error(), -1)
 			return err
 		}
@@ -488,7 +486,7 @@ func (m *Manager) StartFreeTierEngine(runner Runner) error {
 	}
 	// 先绑定公开端口并启动脱敏反代；若公开端口被其它程序占用，直接失败，
 	// 不去拉起一个客户端根本连不上的引擎。
-	if err := m.startEngineProxy(); err != nil {
+	if err := m.startEngineProxyWithRunner(runner); err != nil {
 		setState("failed", err.Error(), -1)
 		return err
 	}
@@ -645,13 +643,15 @@ func (m *Manager) WatchdogFreeTierEngine(runner Runner) {
 		publicPort := m.managerGatewayPort()
 		port := m.engineBackendPort()
 		if !probePort(port, 2*time.Second) {
+			// 先显式关掉公开端口反代再重启引擎，避免重启窗口里残留旧反代或并发补拉。
+			m.stopEngineProxy()
 			_ = m.RestartFreeTierEngine(runner)
 			continue
 		}
 		// 引擎活着，但公开端口上的脱敏反代可能没起来/挂了：补拉起来。
 		if !m.engineProxyRunning() || !probePort(publicPort, 2*time.Second) {
 			m.stopEngineProxy()
-			if err := m.startEngineProxy(); err != nil {
+			if err := m.startEngineProxyWithRunner(runner); err != nil {
 				slog.Warn("free-tier redaction proxy unavailable", "port", publicPort, "error", err)
 			}
 		}
@@ -715,6 +715,8 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 	st.Healthy = true
 	st.State = "ready"
 	if !m.engineProxyRunning() || !probePort(port, 500*time.Millisecond) {
+		// Running 表示客户端实际可用的公开服务在运行；反代挂了就不能报 Running=true。
+		st.Running = false
 		st.Healthy = false
 		st.State = "failed"
 		if st.Error == "" {

@@ -12,7 +12,7 @@ import (
 //
 // GET returns the saved configuration with effective category defaults;
 // POST validates the whole configuration, merges it into config.json and
-// updates this process's snapshot. The provider service (30080) watches the
+// updates this process's snapshot. The provider service (default 30080, configurable) watches the
 // same config.json and applies it within a few seconds.
 func (m *Manager) RedactionHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -93,7 +93,7 @@ func (m *Manager) RedactionPreviewHandler() http.HandlerFunc {
 //
 // It queries the shared redaction-records directory configured at startup
 // (the manager and the provider-service each append their own daily file, so
-// records from both 30080 and 40080 show in one list). Only metadata and
+// records from both the provider service and 40080 show in one list). Only metadata and
 // hints are stored; raw values are never written to disk.
 func (m *Manager) RedactionRecordsHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

@@ -54,3 +54,13 @@
   - API：`GET/DELETE /api/admin/redaction/records`（筛选 days/service/kind/q/blocked/limit/offset）。
   - UI：「隐私脱敏」页新增「脱敏配置 / 脱敏记录」子页，含摘要、按类型筛选、来源筛选、搜索、清空、10 秒轮询。
 - 文档与预览更新：README、docs/API.md、core/redaction/README.md、HTML 预览（新增脱敏记录页签与 40080 覆盖说明）。
+
+## R4：代码审查修复与加固（2026-12-24）
+
+- 40080 脱敏反代（`core/redaction/proxy.go`）：请求体上限 10 MiB（超 413）；脱敏开启时非 `identity` 的 `Content-Encoding` 与非 JSON 请求体返回 415（均不请求上游）；每请求固定 `Active()` 快照并传递至 `Rewrite`；关闭 transport 自动压缩、清理 `Accept-Encoding` 与伪造 `X-Forwarded-*`；重建 body 后同步 `Content-Length` 与 `Transfer-Encoding`；非空 JSON 请求即使 `n==0` 也包 `WrapWriter` 还原历史占位符；`/v1/messages` 不再误伤 `count_tokens`。
+- 拦截错误（`redaction.go`）：`BlockedError.Error()` 与 `SafeErrorMessage` 移除 `Head` 前缀，只含敏感类型与长度。
+- 脱敏记录（`records.go`）：按文件名 `<YYYY-MM-DD>` 日期而非 `ModTime` 做 30 天/100 MiB 清理（每 10 分钟或累计写 8 MiB 触发）；`Clear` 只删匹配记录命名的普通文件（保留其它 `.jsonl`、目录、symlink），错误 `errors.Join` 汇总；读取跳过损坏 JSON 与超 4 MiB 单行（分块丢弃不撑爆内存）且不中断后续记录；`model`/`endpoint` 先 `Scrub` 再截断（120/160 rune）后落盘；`Masked` 只计实际替换处数（不含 `warn` 与 `blocked`）；分页减法防溢出；写盘失败记 `slog.Warn` 不影响请求。
+- 40080 反代生命周期（`freetier_proxy.go` / `freetier_engine.go`）：独立 `proxyMu`（锁顺序 `proxyMu → e.mu`）串行化 start/stop，消除并发启动竞态；`engineBackendPort` 边界简化（`<2` 或 `>=65535` → 40081）；代理不可用时状态 `Running=false`；watchdog 重启引擎前先停反代，补拉反代失败仅告警不杀引擎；旧引擎占用公开端口的清理抽出 `stopLegacyPublicEngine`（`/healthz` 身份 + 排除自身 PID + 引擎二进制名三重闸门，绝不误杀管理器或外来进程），监听失败时可安全回收旧引擎；`runner` 显式透传。
+- 前端与文档：`RedactionPage` 保存经 Promise 链串行化并基于 `cfgRef`/`categoriesRef` 计算最新载荷，保存/加载/预览均带序号丢弃过期响应，失败回滚到最后一次已持久化视图；记录页补齐 13 种加密/密钥类型标签，「最近 24 小时」改为「最近 1 天」，注明摘要为当前筛选范围汇总且 `masked` 不含提醒/拦截；清理把供应商服务写死 30080 的注释，README 与 API 文档补齐 413/415、记录清理与计数口径。
+- 复核：由 `big-pickle`（40080）做只读 diff 复核，修掉其发现的 `toggleCategory` 使用旧 `categories` 闭包问题。
+- 验证：`go build ./...`、`go vet ./core/redaction ./core/manager .`、`go test ./core/redaction`、`go test . -run TestRedaction`、隔离端口下 `core/manager` 相关测试、并发 start/stop/status 压力测试 `-race`（含 `core/redaction` `-race`）、`npm run build`（含 `tsc -b`）全部通过。测试全程使用隔离端口与 `*_test.go` 本地用例（按仓库纪律不入库），未触碰正式版进程与 `D:\Program Files\opencode2api`。

@@ -362,7 +362,7 @@ export type ConfigView = {
   engine_fallback_direct?: boolean
 }
 
-// ── 隐私脱敏（仅供应商服务 30080） ──────────────────────────────────────
+// ── 隐私脱敏（统一模块：供应商服务与 40080 免费层共用） ─────────────────────
 
 export type RedactionRule = { kind: string; prefix?: string; regex?: string }
 export type RedactionAction = '' | 'mask' | 'warn' | 'block'
@@ -1339,7 +1339,7 @@ export const api = {
   // 配置
   configGet: () => req<ConfigView>('GET', '/config'),
   configSet: (key: string, value: string) => req<void>('POST', '/config/set', { key, value }),
-  // 隐私脱敏（供应商服务 30080；仅规则引擎）
+  // 隐私脱敏（供应商服务（默认 30080，可配置为 50080 等）与 40080 免费层共用；当前仅规则引擎）
   redactionGet: () => req<RedactionView>('GET', '/redaction'),
   redactionSave: (cfg: RedactionConfig) => req<RedactionView>('POST', '/redaction', cfg),
   redactionPreview: (text: string, cfg: RedactionConfig) =>

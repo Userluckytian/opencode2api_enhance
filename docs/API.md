@@ -43,20 +43,22 @@
 | `/api/admin/redaction` | `GET` | — | 返回 `{config, categories, action_kinds, active, engine, scope}`；`categories` 含各细分类型当前生效开关，`action_kinds` 含可按类型设置 Mask/Warn/Block 的类型清单 |
 | `/api/admin/redaction` | `POST` | `redaction.Config` | 校验并写入 `config.json` 的 `redaction` 键；返回最新视图。供应商服务监听同文件，约 3 秒内热生效 |
 | `/api/admin/redaction/preview` | `POST` | `{text, config?}` | 用给定草稿配置（缺省用已保存配置）预览脱敏结果：`{masked, hits, n}`；不记住任何值 |
-| `/api/admin/redaction/records` | `GET` | query: `days`(默认 7，最大 30)、`service`(`provider` = 供应商服务 / `free-tier` = 40080 免费层)、`kind`、`q`、`blocked=1`、`limit`、`offset` | 返回 `{items, total, summary, keep_days, keep_bytes}`；记录含时间、来源、端点、模型、命中类型/发现者/动作/次数/占位符/首字符提示，**不含原值** |
-| `/api/admin/redaction/records` | `DELETE` | — | 清空所有脱敏记录（删除 `redaction-records/*.jsonl`） |
+| `/api/admin/redaction/records` | `GET` | query: `days`(默认 7，最大 30)、`service`(`provider` = 供应商服务 / `free-tier` = 40080 免费层)、`kind`、`q`、`blocked=1`、`limit`、`offset` | 返回 `{items, total, summary, keep_days, keep_bytes}`（`summary` 为当前筛选范围内分页前的汇总）；记录含时间、来源、端点、模型、命中类型/发现者/动作/次数/占位符/首字符提示，**不含原值**；`masked` 只计实际替换处数（不含 `warn` 与 `blocked` 请求） |
+| `/api/admin/redaction/records` | `DELETE` | — | 清空脱敏记录（仅删除 `redaction-records/` 下匹配 `<YYYY-MM-DD>-<service>.jsonl` 的普通记录文件，保留其它 `.jsonl`、目录与符号链接） |
 
 请求侧在 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 构造完统一 OpenAI Chat 请求体后脱敏；
 响应侧在最终 `http.ResponseWriter` 上还原（JSON 与 SSE，含跨 chunk 拆分的占位符）。
-命中动作 `block` 返回 400 且不发送上游；脱敏处理失败返回 503（fail closed）。
+命中动作 `block` 返回 400 且不发送上游；脱敏处理失败返回 503（fail closed）。两者错误消息都只含敏感类型与长度，不含命中内容前缀。
+40080 `NewProxy` 在脱敏开启时额外 fail-closed：请求体上限 **10 MiB**（超出返回 **413**）；压缩请求体（非空且非 `identity` 的 `Content-Encoding`）和非 JSON 请求体返回 **415**（均不请求上游）。每次请求使用同一脱敏配置快照并关闭上游压缩，非空 JSON 请求即使 `n==0` 也包装响应以还原历史占位符；`/v1/messages` 判断不会误伤 `/v1/messages/count_tokens` 等子路径。
 `redaction` 配置字段：`enabled`、`secrets`、`personal`、`kinds`、`words`、`words_any_case`、
 `words_whole`、`rules`（`{kind, prefix|regex}`）、`action_secrets`、`action_personal`、`action_words`、
 `actions`（按类型的动作覆盖，`""` 表示显式脱敏，可覆盖组动作）、`allow`、`shape`。
 
 40080 的免费层外部引擎监听内部回环端口（公开端口 + 1），公开端口由管理器内的 `redaction.NewProxy` 接管；
 供应商服务的三个 handler 在请求构造后调用 `redaction.MaskJSONRequest`，响应 writer 用 `redaction.WrapWriter` 还原。
-两个进程各写 `<日期>-<service>.jsonl` 到 `config.json` 同目录的 `redaction-records/`，记录保留 30 天 / 100MB，
-只含元数据、占位符与首字符/前缀提示，不保存原值或完整请求文本；原值只存在于处理进程内存中。
+两个进程各写 `<YYYY-MM-DD>-<service>.jsonl` 到 `config.json` 同目录的 `redaction-records/`，记录保留 30 天 / 100MB
+（按文件名日期而非修改时间清理，每 10 分钟或累计写入 8 MiB 触发一次）。`model`（≤120 rune）与 `endpoint`（≤160 rune）
+落盘前先经 `Scrub` 脱敏；只含元数据、占位符与首字符/前缀提示，不保存原值或完整请求文本；原值只存在于处理进程内存中。
 
 **来源与许可**：设置结构参考 [magpie（yetone/magpie）](https://github.com/yetone/magpie) 的 Privacy & Security；规则引擎复用其 MIT 许可的 `internal/redact`（已复制到 `core/redact`，保留 `LICENSE` 与 provenance，详见 `core/redact/README.md`）；统一模块说明见 `core/redaction/README.md`。
 

@@ -2,8 +2,12 @@ package redaction
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,8 +30,18 @@ const (
 	RecordKeepBytes = int64(100 << 20)
 )
 
-// RequestMeta describes the request a mask applied to. No raw values go in
-// here; it is written to the records file verbatim.
+const (
+	// maxRecordLineBytes bounds a single JSONL line accepted from disk.
+	// Oversized lines are discarded chunk by chunk without buffering them whole.
+	maxRecordLineBytes = 4 << 20
+	// pruneWriteBytes forces a retention pass once this much has been appended
+	// since the last pass, even if 10 minutes have not elapsed yet.
+	pruneWriteBytes = int64(8 << 20)
+	pruneInterval   = 10 * time.Minute
+)
+
+// RequestMeta describes the request a mask applied to. Fields are scrubbed
+// for secret patterns and length-capped before they are written to disk.
 type RequestMeta struct {
 	Service  string `json:"service,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`
@@ -55,7 +69,7 @@ type Record struct {
 	Endpoint string      `json:"endpoint,omitempty"`
 	Model    string      `json:"model,omitempty"`
 	N        int         `json:"n"`      // all places found, including warn
-	Masked   int         `json:"masked"` // places replaced or held back (not warn)
+	Masked   int         `json:"masked"` // places actually replaced (not warn or blocked)
 	Warned   int         `json:"warned,omitempty"`
 	Blocked  bool        `json:"blocked,omitempty"`
 	Hits     []RecordHit `json:"hits,omitempty"`
@@ -101,11 +115,12 @@ type RecordPage struct {
 // RecordStore persists metadata-only records under dir. With an empty dir it
 // keeps them in memory only (tests and embedded uses).
 type RecordStore struct {
-	mu        sync.Mutex
-	dir       string
-	service   string
-	mem       []Record
-	lastPrune time.Time
+	mu                sync.Mutex
+	dir               string
+	service           string
+	mem               []Record
+	lastPrune         time.Time
+	writtenSincePrune int64
 }
 
 // NewRecordStore returns a store writing <YYYY-MM-DD>-<service>.jsonl files
@@ -168,8 +183,56 @@ func safeService(s string) string {
 	return b.String()
 }
 
-// Add appends one record. Failures are swallowed: keeping records must never
-// break a request (the same rule magpie follows).
+// recordFileDate matches only our own record file names:
+// <YYYY-MM-DD>-<non-empty service>.jsonl. Other .jsonl files (e.g. request
+// archives or a user's notes.jsonl) never match.
+func recordFileDate(name string) (time.Time, bool) {
+	const suffix = ".jsonl"
+	if len(name) < 18 || !strings.HasSuffix(name, suffix) || name[10] != '-' {
+		return time.Time{}, false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return time.Time{}, false
+	}
+	day := name[:10]
+	t, err := time.ParseInLocation("2006-01-02", day, time.Local)
+	if err != nil || t.Format("2006-01-02") != day {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// recordEntryDate returns the file date only for regular (non-symlink,
+// non-directory) files that belong to this store.
+func recordEntryDate(e os.DirEntry) (time.Time, bool) {
+	if e == nil || e.IsDir() || e.Type()&os.ModeType != 0 {
+		return time.Time{}, false
+	}
+	d, ok := recordFileDate(e.Name())
+	if !ok {
+		return time.Time{}, false
+	}
+	info, err := e.Info()
+	if err != nil || !info.Mode().IsRegular() {
+		return time.Time{}, false
+	}
+	return d, true
+}
+
+func cleanMetaField(s string, maxRunes int) string {
+	s = strings.TrimSpace(Scrub(s))
+	if maxRunes > 0 {
+		r := []rune(s)
+		if len(r) > maxRunes {
+			r = r[:maxRunes]
+		}
+		s = string(r)
+	}
+	return strings.TrimSpace(s)
+}
+
+// Add appends one record. Failures are logged and swallowed: keeping records
+// must never break a request (the same rule magpie follows).
 func (s *RecordStore) Add(r Record) {
 	if s == nil {
 		return
@@ -198,64 +261,138 @@ func (s *RecordStore) Add(r Record) {
 		return
 	}
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		slog.Warn("redaction records mkdir failed", "dir", s.dir, "error", err)
 		return
 	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		slog.Warn("redaction record marshal failed", "error", err)
+		return
+	}
+	b = append(b, '\n')
 	path := filepath.Join(s.dir, r.Time.Local().Format("2006-01-02")+"-"+safeService(r.Service)+".jsonl")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		slog.Warn("redaction record open failed", "path", path, "error", err)
 		return
 	}
-	if b, err := json.Marshal(r); err == nil {
-		b = append(b, '\n')
-		_, _ = f.Write(b)
+	n, werr := f.Write(b)
+	cerr := f.Close()
+	if werr != nil {
+		slog.Warn("redaction record write failed", "path", path, "error", werr)
+		return
 	}
-	_ = f.Close()
-	s.pruneLocked(now)
+	if cerr != nil {
+		slog.Warn("redaction record close failed", "path", path, "error", cerr)
+		return
+	}
+	s.writtenSincePrune += int64(n)
+	if s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= pruneInterval || s.writtenSincePrune >= pruneWriteBytes {
+		s.pruneLocked(now)
+	}
 }
 
+// pruneLocked applies the retention policy. Age is judged by the date in the
+// file name (<YYYY-MM-DD>-...), not ModTime: appending or touching an old file
+// must not keep expired records alive, and copying files must not expire fresh
+// ones early. Caller must hold s.mu.
 func (s *RecordStore) pruneLocked(now time.Time) {
-	if !s.lastPrune.IsZero() && now.Sub(s.lastPrune) < 10*time.Minute {
-		return
-	}
 	s.lastPrune = now
+	s.writtenSincePrune = 0
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			slog.Warn("redaction records prune readdir failed", "dir", s.dir, "error", err)
+		}
 		return
 	}
 	cutoff := now.AddDate(0, 0, -RecordKeepDays)
 	type fileInfo struct {
 		path string
+		name string
 		size int64
-		mod  time.Time
+		date time.Time
 	}
 	var files []fileInfo
 	var total int64
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+		date, ok := recordEntryDate(e)
+		if !ok {
+			continue
+		}
+		p := filepath.Join(s.dir, e.Name())
+		if date.Before(cutoff) {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				slog.Warn("redaction record prune remove failed", "path", p, "error", err)
+			}
 			continue
 		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		if info.ModTime().Before(cutoff) {
-			_ = os.Remove(filepath.Join(s.dir, e.Name()))
-			continue
-		}
-		files = append(files, fileInfo{path: filepath.Join(s.dir, e.Name()), size: info.Size(), mod: info.ModTime()})
+		files = append(files, fileInfo{path: p, name: e.Name(), size: info.Size(), date: date})
 		total += info.Size()
 	}
 	if total <= RecordKeepBytes {
 		return
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].date.Equal(files[j].date) {
+			return files[i].name < files[j].name
+		}
+		return files[i].date.Before(files[j].date)
+	})
 	for _, f := range files {
 		if total <= RecordKeepBytes {
 			break
 		}
-		if os.Remove(f.path) == nil {
+		if err := os.Remove(f.path); err == nil || os.IsNotExist(err) {
 			total -= f.size
+		} else {
+			slog.Warn("redaction record size prune failed", "path", f.path, "error", err)
 		}
+	}
+}
+
+// readRecordLines streams newline-delimited records without ever buffering
+// more than maxRecordLineBytes for one line. A corrupt or oversized line is
+// skipped on its own and never aborts the rest of the file.
+func readRecordLines(r io.Reader, fn func([]byte)) error {
+	br := bufio.NewReaderSize(r, 64<<10)
+	line := make([]byte, 0, 4096)
+	discard := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if !discard {
+			if len(line)+len(frag) > maxRecordLineBytes {
+				discard = true
+				line = line[:0]
+			} else {
+				line = append(line, frag...)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
+			if !discard {
+				if t := bytes.TrimSpace(line); len(t) > 0 {
+					fn(t)
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if !discard {
+			if t := bytes.TrimSpace(line); len(t) > 0 {
+				fn(t)
+			}
+		}
+		line = line[:0]
+		discard = false
 	}
 }
 
@@ -267,31 +404,33 @@ func (s *RecordStore) readAll() []Record {
 	}
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			slog.Warn("redaction records readdir failed", "dir", s.dir, "error", err)
+		}
 		return nil
 	}
 	var out []Record
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+		if _, ok := recordEntryDate(e); !ok {
 			continue
 		}
-		f, err := os.Open(filepath.Join(s.dir, e.Name()))
+		path := filepath.Join(s.dir, e.Name())
+		f, err := os.Open(path)
 		if err != nil {
+			slog.Warn("redaction record open for read failed", "path", path, "error", err)
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
+		rerr := readRecordLines(f, func(line []byte) {
 			var r Record
-			if json.Unmarshal([]byte(line), &r) != nil || r.Time.IsZero() {
-				continue
+			if json.Unmarshal(line, &r) != nil || r.Time.IsZero() {
+				return
 			}
 			out = append(out, r)
-		}
+		})
 		_ = f.Close()
+		if rerr != nil {
+			slog.Warn("redaction record read failed", "path", path, "error", rerr)
+		}
 	}
 	return out
 }
@@ -376,9 +515,9 @@ func (s *RecordStore) List(f RecordFilter) RecordPage {
 	if offset >= total {
 		matched = []Record{}
 	} else {
-		end := offset + limit
-		if end > total {
-			end = total
+		end := total
+		if limit < total-offset {
+			end = offset + limit
 		}
 		matched = matched[offset:end]
 	}
@@ -434,16 +573,18 @@ func summarizeRecords(records []Record) RecordSummary {
 	return sum
 }
 
-// Clear removes every .jsonl file in the store directory (or the in-memory
-// slice when no directory is configured).
+// Clear removes this store's record files (<YYYY-MM-DD>-<service>.jsonl) in
+// the store directory, or the in-memory slice when no directory is configured.
+// Unrelated .jsonl files, subdirectories and symlinks are left untouched. All
+// eligible files are attempted even when some removals fail.
 func (s *RecordStore) Clear() error {
 	if s == nil {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.dir == "" {
-		s.mu.Lock()
 		s.mem = nil
-		s.mu.Unlock()
 		return nil
 	}
 	entries, err := os.ReadDir(s.dir)
@@ -453,20 +594,21 @@ func (s *RecordStore) Clear() error {
 		}
 		return err
 	}
+	var errs []error
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+		if _, ok := recordEntryDate(e); !ok {
 			continue
 		}
 		if err := os.Remove(filepath.Join(s.dir, e.Name())); err != nil && !os.IsNotExist(err) {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // RecordOutbound records one request's grouped hits under the process-wide
-// store. It is safe to call from any module (30080 handler, 40080 proxy, a
-// future gateway); nothing is recorded when there are no hits.
+// store. It is safe to call from any module (provider handler, 40080 proxy,
+// a future gateway); nothing is recorded when there are no hits.
 func RecordOutbound(meta RequestMeta, hits []Hit, blocked bool) {
 	if len(hits) == 0 {
 		return
@@ -475,9 +617,9 @@ func RecordOutbound(meta RequestMeta, hits []Hit, blocked bool) {
 	r := Record{
 		ID:       nextRecordID(now),
 		Time:     now,
-		Service:  strings.TrimSpace(meta.Service),
-		Endpoint: strings.TrimSpace(meta.Endpoint),
-		Model:    strings.TrimSpace(meta.Model),
+		Service:  safeService(meta.Service),
+		Endpoint: cleanMetaField(meta.Endpoint, 160),
+		Model:    cleanMetaField(meta.Model, 120),
 		Blocked:  blocked,
 	}
 	for _, h := range hits {
@@ -495,10 +637,11 @@ func RecordOutbound(meta RequestMeta, hits []Hit, blocked bool) {
 		}
 		r.Hits = append(r.Hits, rh)
 		r.N += rh.Count
-		if rh.Action != "warn" {
-			r.Masked += rh.Count
-		} else {
+		switch {
+		case rh.Action == "warn":
 			r.Warned += rh.Count
+		case !blocked:
+			r.Masked += rh.Count
 		}
 	}
 	DefaultRecordStore().Add(r)
@@ -506,8 +649,8 @@ func RecordOutbound(meta RequestMeta, hits []Hit, blocked bool) {
 
 // MaskJSONRequest masks an OpenAI-Chat-shaped body with the saved config and
 // records a metadata-only entry when a value was found or blocked. It is the
-// single entry point for custom handlers (30080) while NewProxy covers
-// transparent HTTP gateways (40080).
+// single entry point for custom handlers (provider service) while NewProxy
+// covers transparent HTTP gateways (40080).
 func MaskJSONRequest(body []byte, meta RequestMeta) ([]byte, int, []Hit, error) {
 	out, raw, err := MaskJSON(body)
 	n := MaskedPlaces(raw)
