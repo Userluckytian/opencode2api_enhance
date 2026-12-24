@@ -1,6 +1,6 @@
 # core/redaction — 统一、可插拔的隐私脱敏模块
 
-本包是 opencode2api 的独立隐私脱敏模块，封装 magpie MIT `internal/redact` 规则引擎（`core/redact`），并叠加配置、命中还原、脱敏记录与透明反代适配。当前阶段只启用规则引擎；本地 AI 模型与图片 OCR 列入后续。
+本包是 opencode2api 的独立隐私脱敏模块，封装 [magpie（yetone/magpie）](https://github.com/yetone/magpie) MIT `internal/redact` 规则引擎（`core/redact`），并叠加配置、命中还原、脱敏记录与透明反代适配。设置结构参考 magpie 的 Privacy & Security。当前阶段只启用规则引擎；本地 AI 模型与图片 OCR 列入后续。
 
 ## 两种接入方式
 

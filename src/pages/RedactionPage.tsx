@@ -662,6 +662,18 @@ export default function RedactionPage({
       <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11.5px] leading-relaxed text-amber-800">
         {scope || '统一模块：覆盖供应商服务（30080）与免费层网关（40080）；当前为规则引擎，本地模型与图片 OCR 后续提供。'}
         配置同时作用于 30080 与 40080，两个端口共用同一份脱敏模块与脱敏记录。当前为<b>规则引擎</b>，本地 AI 模型与图片 OCR 暂未包含。原值只保存在服务进程内存中，不落盘。
+        <div className="mt-1 text-[11px] text-amber-700/80">
+          参考源：
+          <a
+            href="https://github.com/yetone/magpie"
+            target="_blank"
+            rel="noreferrer"
+            className="mx-1 underline hover:text-amber-900"
+          >
+            magpie（yetone/magpie）
+          </a>
+          （MIT）的 Privacy &amp; Security 设置结构与 <code className="font-mono">internal/redact</code> 规则引擎。
+        </div>
       </div>
 
       {/* 总开关 */}
@@ -953,6 +965,25 @@ export default function RedactionPage({
               )}
             </div>
           ) : null}
+        </div>
+      </section>
+
+      <section className="rounded-2xl border border-zinc-200 bg-white shadow-sm px-4 py-3 text-[11.5px] leading-relaxed text-zinc-500">
+        <div className="text-[12px] font-medium text-zinc-700">来源与许可</div>
+        <div className="mt-1">
+          本功能的设置结构、规则引擎与占位符还原机制参考
+          <a
+            href="https://github.com/yetone/magpie"
+            target="_blank"
+            rel="noreferrer"
+            className="mx-1 text-teal-700 underline hover:text-teal-900"
+          >
+            magpie（yetone/magpie）
+          </a>
+          ，规则核心来自其 MIT 许可的 <code className="font-mono">internal/redact</code>（已复制到{' '}
+          <code className="font-mono">core/redact</code> 并保留 LICENSE 与 provenance）。详见{' '}
+          <code className="font-mono">core/redaction/README.md</code> 与{' '}
+          <code className="font-mono">core/redact/README.md</code>。
         </div>
       </section>
 

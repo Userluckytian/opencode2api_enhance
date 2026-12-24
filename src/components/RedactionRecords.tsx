@@ -168,7 +168,8 @@ export default function RedactionRecords({
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11.5px] leading-relaxed text-amber-800">
-        记录由统一的 <code className="font-mono">core/redaction</code> 模块写入，30080 供应商与 40080 免费层共用同一份列表。
+        记录由统一的 <code className="font-mono">core/redaction</code> 模块写入，30080 供应商与 40080 免费层共用同一份列表；
+        规则引擎参考 <a href="https://github.com/yetone/magpie" target="_blank" rel="noreferrer" className="underline">magpie（yetone/magpie，MIT）</a>。
         只保存请求元数据、命中类型、占位符与首字符提示，<b>不保存原值</b>；最多保留 30 天 / 100MB。
       </div>
 

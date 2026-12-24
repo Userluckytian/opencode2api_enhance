@@ -58,6 +58,8 @@
 两个进程各写 `<日期>-<service>.jsonl` 到 `config.json` 同目录的 `redaction-records/`，记录保留 30 天 / 100MB，
 只含元数据、占位符与首字符/前缀提示，不保存原值或完整请求文本；原值只存在于处理进程内存中。
 
+**来源与许可**：设置结构参考 [magpie（yetone/magpie）](https://github.com/yetone/magpie) 的 Privacy & Security；规则引擎复用其 MIT 许可的 `internal/redact`（已复制到 `core/redact`，保留 `LICENSE` 与 provenance，详见 `core/redact/README.md`）；统一模块说明见 `core/redaction/README.md`。
+
 ## 节点导入（管理）
 
 > **2026-12-23 校订**：本节原引用的 `clash_parse.go:ListNodesWithGroup`、
