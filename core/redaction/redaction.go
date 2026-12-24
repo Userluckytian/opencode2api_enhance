@@ -383,7 +383,7 @@ func ViewOf(cfg Config) View {
 		Categories:  CategoriesView(cfg),
 		Active:      cfg.Enabled,
 		Engine:      "rules",
-		Scope:       "统一模块：覆盖供应商服务（30080）与免费层网关（40080）；当前为规则引擎，本地模型与图片 OCR 后续提供。",
+		Scope:       "统一模块：覆盖供应商服务（默认 30080，可配置为其它端口）与免费层网关（40080）；当前为规则引擎，本地模型与图片 OCR 后续提供。",
 		ActionKinds: actionKindsFor(cfg),
 	}
 }

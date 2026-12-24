@@ -660,8 +660,8 @@ export default function RedactionPage({
       {tabs}
 
       <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11.5px] leading-relaxed text-amber-800">
-        {scope || '统一模块：覆盖供应商服务（30080）与免费层网关（40080）；当前为规则引擎，本地模型与图片 OCR 后续提供。'}
-        配置同时作用于 30080 与 40080，两个端口共用同一份脱敏模块与脱敏记录。当前为<b>规则引擎</b>，本地 AI 模型与图片 OCR 暂未包含。原值只保存在服务进程内存中，不落盘。
+        {scope || '统一模块：覆盖供应商服务（默认 30080，可配置为其它端口）与免费层网关（40080）；当前为规则引擎，本地模型与图片 OCR 后续提供。'}
+        配置同时作用于供应商服务（按实际配置端口生效）与 40080 免费层网关，共用同一份脱敏模块与脱敏记录。当前为<b>规则引擎</b>，本地 AI 模型与图片 OCR 暂未包含。原值只保存在服务进程内存中，不落盘。
         <div className="mt-1 text-[11px] text-amber-700/80">
           参考源：
           <a

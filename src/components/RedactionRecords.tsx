@@ -64,7 +64,7 @@ function byLabel(by?: string) {
 }
 
 function serviceLabel(s?: string) {
-  if (s === 'provider') return '30080 · 供应商'
+  if (s === 'provider') return '供应商服务'
   if (s === 'free-tier') return '40080 · 免费层'
   return s || '未知来源'
 }
@@ -168,7 +168,7 @@ export default function RedactionRecords({
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11.5px] leading-relaxed text-amber-800">
-        记录由统一的 <code className="font-mono">core/redaction</code> 模块写入，30080 供应商与 40080 免费层共用同一份列表；
+        记录由统一的 <code className="font-mono">core/redaction</code> 模块写入，供应商服务（按实际配置端口）与 40080 免费层共用同一份列表；
         规则引擎参考 <a href="https://github.com/yetone/magpie" target="_blank" rel="noreferrer" className="underline">magpie（yetone/magpie，MIT）</a>。
         只保存请求元数据、命中类型、占位符与首字符提示，<b>不保存原值</b>；最多保留 30 天 / 100MB。
       </div>
@@ -227,7 +227,7 @@ export default function RedactionRecords({
             className="px-2.5 py-1.5 rounded-lg border border-zinc-200 text-[12.5px] bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/30"
           >
             <option value="">全部来源</option>
-            <option value="provider">30080 · 供应商服务</option>
+            <option value="provider">供应商服务（自定义源 / 插件）</option>
             <option value="free-tier">40080 · 免费层</option>
           </select>
           <select
