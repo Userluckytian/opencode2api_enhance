@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+
+	"github.com/6Kmfi6HP/opencode2api/core/redaction"
 )
 
 // DefaultPassword 是未配置密码时的生效默认值。
@@ -43,6 +45,8 @@ type Config struct {
 	Routing map[string]any `json:"routing,omitempty"`
 	// AutoModel auto 虚拟模型配置（与根 AppConfig 双结构共用 auto_model 键）。
 	AutoModel *AutoModelCfg `json:"auto_model,omitempty"`
+	// Redaction 请求内容脱敏设置（与主程序 AppConfig 共用同一 config.json 键）。
+	Redaction *redaction.Config `json:"redaction,omitempty"`
 
 	// ---- 免费层引擎（40080，opencode2api-win）----
 	// EngineEnabled 未设置（nil）默认开启：管理进程自动拉起引擎并看护。
@@ -823,13 +827,14 @@ func engineChannelOrder(cfg Config) string {
 // ConfigView 是前端 /api/admin/config 的响应形态（密码脱敏）。
 // ConfigView 前端视图（v2.0.0 精简：免费层配置项已移除）。
 type ConfigView struct {
-	BaseURL           string `json:"base_url"`
-	DefaultPassword   string `json:"default_password"`
-	HasPassword       bool   `json:"has_password"`
-	CallLogMax        int64  `json:"call_log_max"`
-	UiPollIntervalSec int    `json:"ui_poll_interval_sec"`
-	HasGatewayKey     bool   `json:"has_gateway_key"`
-	GatewayKey        string `json:"gateway_key"`
+	BaseURL           string            `json:"base_url"`
+	Redaction         *redaction.Config `json:"redaction,omitempty"`
+	DefaultPassword   string            `json:"default_password"`
+	HasPassword       bool              `json:"has_password"`
+	CallLogMax        int64             `json:"call_log_max"`
+	UiPollIntervalSec int               `json:"ui_poll_interval_sec"`
+	HasGatewayKey     bool              `json:"has_gateway_key"`
+	GatewayKey        string            `json:"gateway_key"`
 
 	// 服务端口
 	GatewayPort  uint16 `json:"gateway_port"`
@@ -880,6 +885,7 @@ func (m *Manager) ConfigViewOf() ConfigView {
 	}
 	return ConfigView{
 		BaseURL:           cfg.BaseURL,
+		Redaction:         cfg.Redaction,
 		DefaultPassword:   maskSecret(cfg.DefaultPassword),
 		HasPassword:       cfg.DefaultPassword != "",
 		CallLogMax:        callLogMax,

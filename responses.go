@@ -700,6 +700,8 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
+	w, finishRedaction, redactionOn := setupRedaction(w)
+	defer finishRedaction()
 	auth := extractUpstreamAuth(r)
 	body, err := io.ReadAll(io.LimitReader(r.Body, 10*1024*1024))
 	if err != nil {
@@ -708,7 +710,7 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cnt := requestCount.Add(1)
-	slog.Debug("responses request body", "count", cnt, "body", string(body))
+	slog.Debug("responses request body", "count", cnt, "body_len", len(body))
 
 	var respReq ResponsesAPIRequest
 	if err := json.Unmarshal(body, &respReq); err != nil {
@@ -874,6 +876,20 @@ func responsesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 选路埋点回流：厂商经 ctx 上的 sink 回写决策快照与尝试链（与 chat_handler 同语义）。
+	if redactionOn {
+		maskedBody, maskedN, rhits, rerr := maskUpstreamBody(upstreamBody)
+		if rerr != nil {
+			callRec.Status = "fail"
+			callRec.ErrMsg = redactionErrorMessage(rerr)
+			callRec.DurationMS = time.Since(startTime).Milliseconds()
+			recordCall(callRec)
+			writeRedactionError(w, rerr, "responses")
+			return
+		}
+		upstreamBody = maskedBody
+		redactionCallEvent(&callRec, maskedN, rhits)
+	}
+
 	instSink := contract.NewInstrumentSink()
 	callCtx = contract.WithInstrumentSink(callCtx, instSink)
 	if r.Header.Get("X-Oc2a-Probe") == "1" && isLoopbackRequest(r) {
