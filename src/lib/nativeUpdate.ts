@@ -7,6 +7,7 @@
 // - Windows 的 NSIS 安装是静默的（不弹安装向导），安装前会自动退出应用、装完自动重启；
 //   安装包由系统写到 %TEMP%，没有常驻缓存。
 import { isDesktop } from './env'
+import { updateApi } from './api'
 import type { Update } from '@tauri-apps/plugin-updater'
 
 export type UpdatePhase = 'idle' | 'checking' | 'downloading' | 'ready' | 'installing' | 'error'
@@ -35,6 +36,16 @@ let checkPromise: Promise<NativeUpdateInfo | null> | null = null
 
 export function nativeUpdateSupported(): boolean {
   return isDesktop
+}
+
+/**
+ * 预热本机更新清单缓存（fire-and-forget）：用户点「检查更新」/打开更新弹窗时调用，
+ * 让 core 在后台把清单缓存刷热，紧接着的 Tauri check（走 40099）即可秒回。
+ * 与 check 并行不冲突：refresh 只是入队后台任务，立即返回。
+ */
+export function prewarmNativeUpdate(): void {
+  if (!isDesktop) return
+  void updateApi.refreshManifest().catch(() => {})
 }
 
 function isWindows(): boolean {
@@ -110,38 +121,74 @@ async function doCheckNativeUpdate(): Promise<NativeUpdateInfo | null> {
   }
 }
 
-/** 下载当前 pending 的安装包；进度通过回调上报。重复调用共用同一个下载。 */
-export function downloadNativeUpdate(onProgress: (p: UpdateProgress) => void): Promise<void> {
-  if (downloadPromise) return downloadPromise
-  const entry = pending
-  if (!entry) return Promise.reject(new Error('尚未获取到可安装的版本，请重新检查更新'))
-
+/** 单次下载尝试（pending 的当前清单 URL）。失败上抛供换源重试判断。 */
+async function downloadOnce(entry: Pending, onProgress: (p: UpdateProgress) => void): Promise<{ downloaded: number; total: number | null }> {
   let total: number | null = null
   let downloaded = 0
   onProgress({ phase: 'downloading', downloaded: 0, total: null, percent: null })
+  await entry.update.download((event) => {
+    if (event.event === 'Started') {
+      total = event.data.contentLength ?? null
+      onProgress({ phase: 'downloading', downloaded, total, percent: total ? 0 : null })
+    } else if (event.event === 'Progress') {
+      downloaded += event.data.chunkLength
+      onProgress({
+        phase: 'downloading',
+        downloaded,
+        total,
+        percent: total && total > 0 ? Math.min(99, (downloaded / total) * 100) : null,
+      })
+    }
+  })
+  return { downloaded, total }
+}
 
-  downloadPromise = entry.update
-    .download((event) => {
-      if (event.event === 'Started') {
-        total = event.data.contentLength ?? null
-        onProgress({ phase: 'downloading', downloaded, total, percent: total ? 0 : null })
-      } else if (event.event === 'Progress') {
-        downloaded += event.data.chunkLength
-        onProgress({
-          phase: 'downloading',
-          downloaded,
-          total,
-          percent: total && total > 0 ? Math.min(99, (downloaded / total) * 100) : null,
-        })
+// 下载失败自动换源重试上限：向 core 回报坏镜像 → 重新 check（core 剔除拉黑主机
+// 后下发新镜像地址）→ 再下。v2.2.1 实测公益镜像大文件常中断（28MB 要 2 分钟+）。
+const DOWNLOAD_SOURCE_RETRIES = 2
+
+/**
+ * 下载当前 pending 的安装包；进度通过回调上报。重复调用共用同一个下载。
+ * 失败时自动换源重试（≤DOWNLOAD_SOURCE_RETRIES 次）：回报 core 拉黑当前镜像主机，
+ * 重新取清单拿新地址后再下。最终仍失败则上抛最后一个错误。
+ */
+export function downloadNativeUpdate(onProgress: (p: UpdateProgress) => void): Promise<void> {
+  if (downloadPromise) return downloadPromise
+  if (!pending) return Promise.reject(new Error('尚未获取到可安装的版本，请重新检查更新'))
+
+  downloadPromise = (async () => {
+    let entry = pending
+    if (!entry) throw new Error('尚未获取到可安装的版本，请重新检查更新')
+    let lastErr: unknown = null
+    for (let attempt = 0; attempt <= DOWNLOAD_SOURCE_RETRIES; attempt++) {
+      try {
+        const { downloaded, total } = await downloadOnce(entry, onProgress)
+        downloadedVersion = entry.version
+        onProgress({ phase: 'ready', downloaded, total, percent: 100 })
+        return
+      } catch (e) {
+        lastErr = e
+        if (attempt >= DOWNLOAD_SOURCE_RETRIES) break
+        // 坏源换源：先释放旧 pending（含半截下载），回报 core，再 check 新清单。
+        const old = entry
+        pending = null
+        downloadedVersion = null
+        void old.update.close().catch(() => {})
+        await updateApi.reportMirrorFail().catch(() => {})
+        try {
+          await doCheckNativeUpdate() // 重建 pending：core 已拉黑坏主机，下发新镜像地址
+          if (!pending) break
+          entry = pending
+        } catch {
+          break // 清单都拿不到，不再重试
+        }
+        onProgress({ phase: 'downloading', downloaded: 0, total: null, percent: null, message: '下载源不可用，正在换源重试…' })
       }
-    })
-    .then(() => {
-      downloadedVersion = entry.version
-      onProgress({ phase: 'ready', downloaded, total, percent: 100 })
-    })
-    .finally(() => {
-      downloadPromise = null
-    })
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('下载失败')
+  })().finally(() => {
+    downloadPromise = null
+  })
 
   return downloadPromise
 }

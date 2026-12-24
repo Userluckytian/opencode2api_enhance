@@ -1655,3 +1655,14 @@ export type ClashRegStatus = {
   slots: ClashRegSlot[]
   warning?: string
 }
+
+// ─── 更新链加速（v2.2.1）：清单预热 + 下载失败换源回报 ──────────────────
+// 与 40099 的壳专用清单服务分离：这里走面板同源 40000（会话鉴权），避免 WebView 跨源。
+export type UpdateMirrorFailReport = { ok: boolean; blocked: string; blocked_applied: boolean }
+
+export const updateApi = {
+  /** 后台预热本机平台的更新清单（立即返回，去重由后端单飞保证）。 */
+  refreshManifest: () => req<{ ok: boolean; queued: boolean }>('POST', '/update/manifest/refresh'),
+  /** 安装包下载失败回报：后端拉黑上次下发的镜像主机，下次清单改写自然换源。 */
+  reportMirrorFail: () => req<UpdateMirrorFailReport>('POST', '/update/mirror-fail'),
+}

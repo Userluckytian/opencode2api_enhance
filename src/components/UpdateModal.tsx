@@ -14,6 +14,7 @@ import {
   downloadedNativeVersion,
   pendingNativeVersion,
   installNativeUpdate,
+  prewarmNativeUpdate,
   type NativeUpdateInfo,
   type UpdateProgress,
 } from '../lib/nativeUpdate'
@@ -59,6 +60,7 @@ export default function UpdateModal({
     setPrep(null)
     ;(async () => {
       try {
+        prewarmNativeUpdate()
         const r = await checkNativeUpdate()
         if (cancelled) return
         if (!r) {
@@ -216,7 +218,7 @@ export default function UpdateModal({
           {step === 'downloading' && (
             <div className="space-y-2">
               <div className="flex items-center justify-between text-[12px] text-zinc-600">
-                <span>正在下载安装包…</span>
+                <span>{progress.message || '正在下载安装包…'}</span>
                 <span className="font-mono">
                   {fmtSize(progress.downloaded)}
                   {progress.total ? ` / ${fmtSize(progress.total)}` : ''}

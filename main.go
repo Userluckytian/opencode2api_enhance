@@ -796,6 +796,11 @@ func registerHTTPRoutes(mux *http.ServeMux, managerInst *manager.Manager, plugin
 	mux.HandleFunc("/api/admin/free-tier/direct-probe", loggingMiddleware(requireAuth(freeTierDirectProbeHandler(managerInst))))
 	// 诊断：四服务自检 + 配置/二进制检查
 	mux.HandleFunc("/api/admin/diag", loggingMiddleware(requireAuth(diagHandler(managerInst))))
+	// 更新清单加速（v2.2.1）：面板「检查更新」后台预热 + 安装包下载失败换源回报。
+	// 走面板同源 40000（requireAuth 会话鉴权），与 40099 的壳专用清单服务分开，
+	// 避免 WebView 跨源 CORS；Tauri 插件仍只从 40099 取清单。
+	mux.HandleFunc("/api/admin/update/manifest/refresh", loggingMiddleware(requireAuth(managerInst.UpdateManifestRefreshHandler())))
+	mux.HandleFunc("/api/admin/update/mirror-fail", loggingMiddleware(requireAuth(managerInst.UpdateMirrorFailHandler())))
 	// 失败聚合：从调用日志现算「厂商 × 错误码」
 	mux.HandleFunc("/api/admin/fail-aggregate", loggingMiddleware(requireAuth(failAggregateHandler(managerInst))))
 

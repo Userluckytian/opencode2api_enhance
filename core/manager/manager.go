@@ -74,8 +74,17 @@ type Manager struct {
 
 	// updateManifestMu / updateManifestCache 更新清单镜像加速的改写缓存。
 	// 见 updatemirror.go：只服务桌面壳的 updater，按平台缓存 5 分钟。
-	updateManifestMu    sync.Mutex
-	updateManifestCache map[string]updateManifestEntry
+	// v2.2.1 起追加：updateManifestDiskLoaded 磁盘缓存是否已加载；
+	// updateManifestRefreshing 记录后台刷新中的平台键（去重，避免并发刷新）；
+	// updateMirrorBlock* 记录下载失败镜像主机的拉黑到期（供重试换源）。
+	updateManifestMu         sync.Mutex
+	updateManifestCache      map[string]updateManifestEntry
+	updateManifestDiskLoaded bool
+	updateManifestRefreshing map[string]bool
+	// updateManifestFetch 冷路径拉取的可注入替身（测试用确定性实现，空=生产值）。
+	updateManifestFetch manifestFetch
+	updateMirrorBlockMu sync.Mutex
+	updateMirrorBlocked map[string]time.Time
 }
 
 // retryAfterHint 某模型 429 时上游给出的额度重置提示。

@@ -3,7 +3,7 @@ import clsx from 'clsx'
 import { Zap, Settings, BarChart3, ScrollText, Plug, Sparkles, Stethoscope, ShieldCheck } from 'lucide-react'
 import { api } from './lib/api'
 import { useUpdateCheck } from './lib/updates'
-import { nativeUpdateSupported } from './lib/nativeUpdate'
+import { nativeUpdateSupported, prewarmNativeUpdate } from './lib/nativeUpdate'
 import { isDesktop } from './lib/env'
 import { TitleBar } from './components/TitleBar'
 import TaskPanel from './components/TaskPanel'
@@ -299,7 +299,10 @@ export default function App() {
               checking={updateState.checking}
               checkedAt={updateState.checkedAt}
               updateError={updateState.error}
-              onCheckUpdate={() => void updateState.check(true)}
+              onCheckUpdate={() => {
+                prewarmNativeUpdate()
+                void updateState.check(true)
+              }}
               onOpenRelease={openExternal}
               onInstallUpdate={() => setUpdateModalOpen(true)}
               canNativeUpdate={canNativeUpdate}
