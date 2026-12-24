@@ -892,28 +892,35 @@ func (m *Manager) ClashRegApply(req ClashRegApplyRequest) (ClashRegApplyResult, 
 		clashErr = "未提供 Clash 外部控制地址，按订阅顺序选源（无延迟排序）"
 	}
 
-	// 用户勾选 = 白名单（预览表默认勾好前 count 行，用户可剔除如「售后邮箱」
-	// 这类页脚节点）。非空时严格按勾选顺序与范围选源；空 = 自动选源。
-	// 勾选少于槽位数时由农场 i%len 在勾选内循环补满——宁可重复自己选的，
-	// 也不悄悄塞回用户明确不要的。
+	// 用户勾选 = 白名单 + 替补池：全量持久化（巡查劣化换源只在其中进行），
+	// 槽位只取勾选顺序的前 count 个——勾得比 8 多是「备胎」语义，不是浪费。
+	// 空勾选 = 自动选源（此时白名单不写入，行为回退旧语义）。
 	selected := req.Selected
 	if len(selected) == 0 {
 		selected = splitLinesOrCommas(cfg.ClashRegSelected)
 	}
 	var chosen []PoolNode
+	whitelist := []string{}
 	selNote := ""
 	if len(selected) > 0 {
 		var dupSel, missSel int
-		chosen, dupSel, missSel = pickSelectedNodes(cache.Nodes, selected, count)
-		if len(chosen) == 0 {
+		picked, dupSel, missSel := pickSelectedNodes(cache.Nodes, selected, 0)
+		if len(picked) == 0 {
 			return res, fmt.Errorf("勾选的节点都不在当前订阅里（可能已被订阅刷新移除）；请重新预览并勾选")
 		}
-		selNote = fmt.Sprintf("按勾选使用 %d 个节点", len(chosen))
+		for _, n := range picked {
+			whitelist = append(whitelist, n.Fingerprint)
+		}
+		chosen = picked
+		if len(chosen) > count {
+			chosen = chosen[:count]
+		}
+		selNote = fmt.Sprintf("白名单 %d 个节点（槽位取前 %d，其余为劣化替补）", len(picked), len(chosen))
 		if missSel > 0 {
-			selNote += fmt.Sprintf("（%d 个勾选已不在订阅中，跳过）", missSel)
+			selNote += fmt.Sprintf("；%d 个勾选已不在订阅中，跳过", missSel)
 		}
 		if dupSel > 0 {
-			selNote += fmt.Sprintf("（%d 个勾选因同服务器去重）", dupSel)
+			selNote += fmt.Sprintf("；%d 个勾选因同服务器去重", dupSel)
 		}
 	} else {
 		chosen = selectClashRegNodes(cache.Nodes, infos, count, excludeCF, udpOnly, nil)
@@ -981,10 +988,10 @@ func (m *Manager) ClashRegApply(req ClashRegApplyRequest) (ClashRegApplyResult, 
 	now := time.Now().Format(time.RFC3339)
 	_ = m.ConfigSet("clash_reg_last_sync", now)
 	_ = m.ConfigSet("clash_reg_warning", "")
-	// 勾选持久化为白名单：巡查换源也只在其中进行（用户明确剔除的页脚节点
-	// 不会被 5 分钟巡查悄悄塞回来）。存 chosen 而非 req.Selected，把
-	// 「跳过缺失/去重」后的实际结果固化，巡查时指纹都已验证存在。
-	_ = m.ConfigSet("clash_reg_selected", strings.Join(fps, "\n"))
+	// 持久化白名单 = 全量勾选（替补池），不是只有 8 槽：巡查劣化换源在这批里
+	// 挑，前 count 之外的勾选节点作为备胎生效——这正是「勾得多」的意义。
+	// 自动模式（whitelist 空）清空该键，巡查回退全订阅选源（旧语义）。
+	_ = m.ConfigSet("clash_reg_selected", strings.Join(whitelist, "\n"))
 
 	res.Status = "ok"
 	res.Slots = m.clashRegSlotsFromFarm()

@@ -462,11 +462,11 @@ export default function ClashRegModal({
                       <input
                         type="checkbox"
                         className="accent-teal-600"
-                        title="全选/全不选（全不选 = 自动选源）"
-                        checked={sorted.some((x) => x.fingerprint) && sorted.filter((x) => x.fingerprint && checked.has(x.fingerprint)).length >= Math.min(countN, sorted.filter((x) => x.fingerprint).length)}
+                        title="全选/全不选可见节点（全不选 = 自动选源）"
+                        checked={sorted.filter((x) => x.fingerprint).length > 0 && sorted.filter((x) => x.fingerprint && checked.has(x.fingerprint)).length === sorted.filter((x) => x.fingerprint).length}
                         onChange={(e) => {
                           if (e.target.checked) {
-                            setChecked(new Set(sorted.filter((x) => x.fingerprint).slice(0, countN).map((x) => x.fingerprint as string)))
+                            setChecked(new Set(sorted.filter((x) => x.fingerprint).map((x) => x.fingerprint as string)))
                           } else {
                             setChecked(new Set())
                           }
@@ -528,7 +528,7 @@ export default function ClashRegModal({
               </table>
               {preview.nodes.length > 12 ? (
                 <div className="px-3 py-1.5 text-[11px] text-zinc-400 bg-zinc-50 border-t border-zinc-100">
-                  已勾 {checked.size} 个（= 接管白名单，巡查也只在此范围内换源）；前 12 行为最优先候选，共 {preview.nodes.length} 个节点。全不勾 = 交回自动选源
+                  已勾 {checked.size} 个：前 {countN} 个进注册槽位，其余作为劣化替补（巡查只在这批里换源）。共 {preview.nodes.length} 个节点；全不勾 = 交回自动选源
                 </div>
               ) : null}
             </div>
