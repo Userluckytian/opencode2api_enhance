@@ -354,13 +354,19 @@ func clashFetchProxies(base, secret string) ([]ClashRegNode, error) {
 // ClashRegPreview 预览 Clash 节点（只读，不改任何配置）。
 func (m *Manager) ClashRegPreview(rawURL, secret string) ClashRegPreview {
 	out := ClashRegPreview{Nodes: []ClashRegNode{}, Summary: ClashRegSummary{}}
+	cfg := m.loadConfig()
+	// 与 apply 一致：留空沿用已保存的配置（弹窗 placeholder 承诺「留空沿用」，
+	// 否则重开弹窗直接点测试会得到空结果，看似接管坏了）。
+	if strings.TrimSpace(rawURL) == "" {
+		rawURL = strings.TrimSpace(cfg.ClashExternalURL)
+	}
 	base, err := validateClashURL(rawURL)
 	if err != nil {
 		out.Error = err.Error()
 		return out
 	}
 	if strings.TrimSpace(secret) == "" {
-		secret = m.loadConfig().ClashAuthToken
+		secret = cfg.ClashAuthToken
 	}
 	nodes, err := clashFetchProxies(base, secret)
 	if err != nil {
