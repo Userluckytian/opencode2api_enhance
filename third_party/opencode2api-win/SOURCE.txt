@@ -122,7 +122,7 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
              internal/warp/recheck_test.go、internal/gateway/health_warp_test.go（新增测试）
    规模    : 11 文件，见补丁文件
    作用    : 修复冷却账本固定 24h 且命中即跳过不重验的问题：冷却条目可重验（2xx 清除），
-             配额冷却默认 15m 可配置（Retry-After 可延长、封顶 24h），首次 FreeUsageLimitError
+             配额冷却默认 5m 可配置（Retry-After 可延长、封顶 24h）、每 5m 定时扫描重验冷却 /64（无冷却跳过，有冷却串行注册+precheck），首次 FreeUsageLimitError
              仅标记可疑、二次才短冷却；WARP 初始化失败时 /healthz 返回 degraded + warp_init_failed。
 
    适用    : 九个补丁按名称顺序 01..09 应用后再测试/编译；CI 会把补丁应用到

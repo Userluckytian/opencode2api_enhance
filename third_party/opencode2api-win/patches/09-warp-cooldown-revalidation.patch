@@ -1,23 +1,24 @@
 diff --git a/internal/config/config.go b/internal/config/config.go
-index d245af1..3a85c09 100644
+index d245af1..fe46ded 100644
 --- a/internal/config/config.go
 +++ b/internal/config/config.go
-@@ -105,6 +105,14 @@ type WarpConfig struct {
+@@ -105,6 +105,15 @@ type WarpConfig struct {
  	// `proxies` entry). Only HTTPS registration traffic goes through them; the
  	// WireGuard data plane still leaves from this host (see socks_udp).
  	RegistrationProxies []string `json:"registration_proxies,omitempty"`
 +	// QuotaCooldownSeconds is the default cooldown applied to a /64 that
 +	// answered the free-tier quota limit. Zero uses the built-in default
-+	// (15 minutes). The upstream window is much shorter than the old fixed
-+	// 24h, and cooling blocks are revalidated before they are discarded.
++	// (5 minutes). Cooling blocks are revalidated by the periodic sweep before
++	// they are discarded.
 +	QuotaCooldownSeconds int `json:"quota_cooldown_seconds,omitempty"`
-+	// RecheckSeconds is the minimum interval between revalidation probes for
-+	// the same cooling /64. Zero uses the built-in default (5 minutes).
++	// RecheckSeconds is the interval of the background revalidation sweep and
++	// the minimum spacing between probes of the same cooling /64. Zero uses
++	// the built-in default (5 minutes).
 +	RecheckSeconds int `json:"recheck_seconds,omitempty"`
  }
  
  // Normalize fills the defaults and canonicalizes the stack name.
-@@ -123,6 +131,12 @@ func (w *WarpConfig) Normalize() error {
+@@ -123,6 +132,12 @@ func (w *WarpConfig) Normalize() error {
  	if w.PoolSize < 1 || w.PoolSize > 32 {
  		return errors.New("warp.pool_size must be between 1 and 32")
  	}
@@ -502,7 +503,7 @@ index d498e25..2228c8f 100644
  	}
  }
 diff --git a/internal/warp/pool.go b/internal/warp/pool.go
-index 1ae7c8b..9db6b21 100644
+index 1ae7c8b..ee9a7dd 100644
 --- a/internal/warp/pool.go
 +++ b/internal/warp/pool.go
 @@ -8,6 +8,7 @@ import (
@@ -513,7 +514,7 @@ index 1ae7c8b..9db6b21 100644
  	"net/netip"
  	"net/url"
  	"os"
-@@ -26,10 +27,16 @@ const DefaultPoolSize = 4
+@@ -26,10 +27,20 @@ const DefaultPoolSize = 4
  // floor is kept above one replacement's worth of headroom.
  const maxPreload = 12
  
@@ -523,18 +524,22 @@ index 1ae7c8b..9db6b21 100644
 -const egressCooldown = 24 * time.Hour
 +// defaultQuotaCooldown is how long a public /64 (or IPv4 /32) that answered the
 +// free-tier quota limit stays out of rotation before it is revalidated. The
-+// upstream window is much shorter than the old fixed 24h; cooling entries are
-+// rechecked on registration so recovery does not have to wait for this timer.
-+const defaultQuotaCooldown = 15 * time.Minute
++// upstream window is much shorter than the old fixed 24h; a periodic sweep also
++// rechecks cooling blocks so recovery does not depend on a live request.
++const defaultQuotaCooldown = 5 * time.Minute
 +
-+// defaultRecheckInterval is the minimum spacing between revalidation probes of
-+// the same cooling block. It keeps stale legacy 24h entries from probing the
-+// upstream on every single registration attempt.
++// defaultRecheckInterval is how often the background sweep revalidates cooling
++// blocks. When there are no cooling entries the tick is a no-op.
 +const defaultRecheckInterval = 5 * time.Minute
++
++// recheckBatchSize caps how many fresh registrations one sweep attempts. Each
++// registration can land on any /64, so the sweep probes the cooling blocks it
++// happens to draw instead of hammering the registration API for every entry.
++const recheckBatchSize = 8
  
  // maxEgressCooldown caps an upstream Retry-After. A free-tier window is hours
  // long, and honoring an absurd header (or a clock skew) must not park a block
-@@ -177,6 +184,10 @@ type Pool struct {
+@@ -177,6 +188,10 @@ type Pool struct {
  	// before the gateway existed. It is installed after construction because
  	// the check runs through the gateway's free-tier request shape.
  	verify Verifier
@@ -545,7 +550,7 @@ index 1ae7c8b..9db6b21 100644
  	// relay is the shared SOCKS5 UDP circuit breaker; nil when the outer UDP
  	// goes direct.
  	relay *relayGuard
-@@ -195,7 +206,11 @@ type Pool struct {
+@@ -195,7 +210,11 @@ type Pool struct {
  	cooling       map[string]time.Time
  	manual        map[string]bool
  	falsePositive map[string]bool
@@ -558,7 +563,7 @@ index 1ae7c8b..9db6b21 100644
  	closed        bool
  	refilling     bool
  	scaling       bool
-@@ -301,6 +316,15 @@ type Options struct {
+@@ -301,6 +320,15 @@ type Options struct {
  	// restart does not register the same spent /64 again. Empty disables
  	// persistence.
  	StatePath string
@@ -574,7 +579,7 @@ index 1ae7c8b..9db6b21 100644
  }
  
  // NewWithOptions creates a WARP pool whose exits use the selected IP stack and,
-@@ -343,7 +367,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
+@@ -343,7 +371,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
  		relay = &parsed
  		guard = newRelayGuard(formatter)
  	}
@@ -583,7 +588,7 @@ index 1ae7c8b..9db6b21 100644
  		if guard != nil {
  			if err := guard.acquire(); err != nil {
  				return nil, err
-@@ -383,7 +407,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
+@@ -383,7 +411,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
  			guard.success()
  		}
  		return candidate, nil
@@ -592,7 +597,7 @@ index 1ae7c8b..9db6b21 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -417,9 +441,25 @@ func randomSource(prefix netip.Prefix) (netip.Addr, error) {
+@@ -417,9 +445,25 @@ func randomSource(prefix netip.Prefix) (netip.Addr, error) {
  }
  
  func newPool(ctx context.Context, log logger, size int, statePath string, create func(context.Context) (*exit, error)) (*Pool, error) {
@@ -618,7 +623,7 @@ index 1ae7c8b..9db6b21 100644
  	// Keep the whole pool warm, capped at maxPreload, so a burst finds ready
  	// exits instead of paying for registrations while requests queue. The first
  	// exit is synchronous and gates readiness; the rest register in the
-@@ -433,18 +473,22 @@ func newPool(ctx context.Context, log logger, size int, statePath string, create
+@@ -433,18 +477,22 @@ func newPool(ctx context.Context, log logger, size int, statePath string, create
  	poolCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
  	cooling, manual := loadPenalties(statePath)
  	p := &Pool{
@@ -653,7 +658,142 @@ index 1ae7c8b..9db6b21 100644
  	}
  	if log != nil && len(p.cooling) > 0 {
  		log.Infof("OpenCode WARP inherited %d spent egress block(s) from %s", len(p.cooling), statePath)
-@@ -721,6 +765,31 @@ func (p *Pool) checkQuota(ctx context.Context, e *exit) error {
+@@ -492,9 +540,134 @@ func newPool(ctx context.Context, log logger, size int, statePath string, create
+ 		log.Infof("OpenCode WARP/%s pool ready (max %d exits, preloading %d)", first.stack, size, preload)
+ 	}
+ 	p.startRefill()
++	p.wait.Add(1)
++	go func() {
++		defer p.wait.Done()
++		p.recheckLoop()
++	}()
+ 	return p, nil
+ }
+ 
++// recheckLoop periodically revalidates cooling blocks. It is a no-op when the
++// pool has no cooling entries, so an idle healthy pool never registers extra
++// WARP devices or sends upstream probes.
++func (p *Pool) recheckLoop() {
++	interval := p.recheckInterval
++	if interval <= 0 {
++		interval = defaultRecheckInterval
++	}
++	ticker := time.NewTicker(interval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-p.ctx.Done():
++			return
++		case <-ticker.C:
++			p.revalidateCooling()
++		}
++	}
++}
++
++// revalidateCooling runs one timer sweep over the cooling blocks. Because the
++// engine only persists /64 prefixes (not device credentials), it cannot force
++// Cloudflare to hand out a specific prefix: it registers fresh WARP devices
++// and runs the strict quota precheck on any candidate whose /64 is cooling.
++// A 2xx clears the block (and admits the candidate if the ring has room); a
++// 429 keeps it cooling for the next sweep. Attempts are sequential and capped
++// by recheckBatchSize.
++func (p *Pool) revalidateCooling() {
++	p.mu.Lock()
++	if p.closed || p.newExit == nil {
++		p.mu.Unlock()
++		return
++	}
++	targets := make(map[string]bool, len(p.cooling))
++	for key := range p.cooling {
++		if key != "" && !p.manual[key] {
++			targets[key] = true
++		}
++	}
++	p.mu.Unlock()
++	if len(targets) == 0 {
++		return
++	}
++	p.createMu.Lock()
++	defer p.createMu.Unlock()
++	checked := make(map[string]bool, len(targets))
++	attempts := len(targets)
++	if attempts > recheckBatchSize {
++		attempts = recheckBatchSize
++	}
++	for attempt := 0; attempt < attempts && len(checked) < len(targets); attempt++ {
++		if p.ctx.Err() != nil {
++			return
++		}
++		p.mu.Lock()
++		closed := p.closed
++		p.mu.Unlock()
++		if closed {
++			return
++		}
++		candidate, err := p.newExit(p.ctx)
++		if err != nil {
++			continue
++		}
++		key := candidate.egressKey()
++		p.mu.Lock()
++		_, cooling := p.cooling[key]
++		_, manual := p.manual[key]
++		reserved := p.reserved[key]
++		p.mu.Unlock()
++		if key == "" || !cooling || manual || reserved {
++			if key != "" && cooling && !manual && reserved {
++				checked[key] = true
++			}
++			candidate.close()
++			continue
++		}
++		checked[key] = true
++		if err := p.checkQuotaStrict(p.ctx, candidate); err != nil {
++			p.mu.Lock()
++			if errors.Is(err, ErrEgressSpent) {
++				p.cooling[key] = time.Now().Add(p.quotaCooldownDuration(0))
++			}
++			if p.lastRecheck == nil {
++				p.lastRecheck = make(map[string]time.Time)
++			}
++			p.lastRecheck[key] = time.Now()
++			p.mu.Unlock()
++			if errors.Is(err, ErrEgressSpent) {
++				p.saveCooling()
++			}
++			if p.logger != nil {
++				p.logger.Warnf("OpenCode WARP egress %s still cooling after revalidation: %v", candidate.egress, err)
++			}
++			candidate.close()
++			continue
++		}
++		p.mu.Lock()
++		delete(p.cooling, key)
++		delete(p.manual, key)
++		delete(p.lastRecheck, key)
++		admitted := false
++		if !p.closed && len(p.active) < p.size && !p.reserved[key] {
++			p.reserved[key] = true
++			p.active = append(p.active, candidate)
++			p.notifyLocked()
++			admitted = true
++		}
++		p.mu.Unlock()
++		p.saveCooling()
++		if p.logger != nil {
++			p.logger.Infof("OpenCode WARP/%s egress %s revalidated and restored at %s", candidate.stack, candidate.id, candidate.egress)
++		}
++		if !admitted {
++			candidate.close()
++		}
++	}
++	p.startRefill()
++}
++
+ // pickRegistrar advances the registration rotation and prefers a registrar
+ // whose Cloudflare pause window has already ended. When every registrar is
+ // paused it returns the one with the earliest release so the caller can wait
+@@ -721,6 +894,31 @@ func (p *Pool) checkQuota(ctx context.Context, e *exit) error {
  	}
  }
  
@@ -685,7 +825,7 @@ index 1ae7c8b..9db6b21 100644
  // quarantine writes a spent public block off for the fixed quota cooldown and
  // closes the rejected candidate. The exit never joins the ring, so no live
  // request pays an attempt on it.
-@@ -742,13 +811,23 @@ func (p *Pool) quarantine(e *exit, until time.Time) {
+@@ -742,13 +940,23 @@ func (p *Pool) quarantine(e *exit, until time.Time) {
  }
  
  // Report feeds one upstream response back into the pool. retryAfter, when the
@@ -712,7 +852,7 @@ index 1ae7c8b..9db6b21 100644
  	rotate, reason := lease.exit.observe(status, body)
  	if !rotate {
  		if status >= 200 && status < 300 {
-@@ -759,6 +838,18 @@ func (p *Pool) Report(lease *Lease, status int, body []byte, retryAfter time.Dur
+@@ -759,6 +967,18 @@ func (p *Pool) Report(lease *Lease, status int, body []byte, retryAfter time.Dur
  	p.penalize(lease.exit, reason, retryAfter, classifyPenalty(status, body))
  }
  
@@ -731,7 +871,7 @@ index 1ae7c8b..9db6b21 100644
  // PenalizeEgress parks the active exit whose public egress key is key. A 429
  // can be held back while the caller validates whether it follows the session
  // or the exit; when the rotated session is rejected too, this retires the held
-@@ -811,10 +902,14 @@ func classifyPenalty(status int, body []byte) penaltyKind {
+@@ -811,10 +1031,14 @@ func classifyPenalty(status int, body []byte) penaltyKind {
  	return penaltyQuota
  }
  
@@ -750,7 +890,7 @@ index 1ae7c8b..9db6b21 100644
  	if retryAfter > cooldown {
  		cooldown = retryAfter
  	}
-@@ -824,6 +919,10 @@ func quotaCooldownFor(_ int, retryAfter time.Duration) time.Duration {
+@@ -824,6 +1048,10 @@ func quotaCooldownFor(_ int, retryAfter time.Duration) time.Duration {
  	return cooldown
  }
  
@@ -761,7 +901,7 @@ index 1ae7c8b..9db6b21 100644
  // rateLimitCooldownFor keeps an ordinary rate limit short. A Retry-After may
  // stretch it, but not into the quota range.
  func rateLimitCooldownFor(retryAfter time.Duration) time.Duration {
-@@ -940,7 +1039,7 @@ func (p *Pool) penalize(bad *exit, reason string, retryAfter time.Duration, kind
+@@ -940,7 +1168,7 @@ func (p *Pool) penalize(bad *exit, reason string, retryAfter time.Duration, kind
  	cooldown := transportCooldown
  	switch kind {
  	case penaltyQuota:
@@ -770,13 +910,14 @@ index 1ae7c8b..9db6b21 100644
  	case penaltyRateLimit:
  		cooldown = rateLimitCooldownFor(retryAfter)
  	}
-@@ -1359,18 +1458,73 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
+@@ -1359,18 +1587,73 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
  			if !until.After(now) {
  				delete(p.cooling, subnet)
  				delete(p.manual, subnet)
 +				delete(p.lastRecheck, subnet)
-+			}
-+		}
+ 			}
+ 		}
+-		usable := key != "" && !p.reserved[key] && !p.cooling[key].After(now)
 +		if p.lastRecheck == nil {
 +			p.lastRecheck = make(map[string]time.Time)
 +		}
@@ -789,10 +930,9 @@ index 1ae7c8b..9db6b21 100644
 +			interval := p.recheckInterval
 +			if interval <= 0 {
 +				interval = defaultRecheckInterval
- 			}
++			}
 +			recheckDue = last.IsZero() || now.Sub(last) >= interval
- 		}
--		usable := key != "" && !p.reserved[key] && !p.cooling[key].After(now)
++		}
 +		usable := key != "" && !reserved && (!coolingActive || recheckDue)
  		if usable {
  			p.reserved[key] = true
@@ -861,10 +1001,10 @@ index 58cb84d..9420522 100644
  	if reserved {
 diff --git a/internal/warp/recheck_test.go b/internal/warp/recheck_test.go
 new file mode 100644
-index 0000000..178ed70
+index 0000000..569c839
 --- /dev/null
 +++ b/internal/warp/recheck_test.go
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,411 @@
 +package warp
 +
 +import (
@@ -875,6 +1015,7 @@ index 0000000..178ed70
 +	"net/netip"
 +	"os"
 +	"path/filepath"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +)
@@ -1158,4 +1299,120 @@ index 0000000..178ed70
 +	if parked {
 +		t.Fatal("startup revalidation did not clear the cooling entry")
 +	}
++}
++
++func TestRevalidateCoolingSweepRestoresAndAdmits(t *testing.T) {
++	ip := netip.MustParseAddr("2a09:bac1:7680:28::1")
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	pool.size = 1
++	pool.cooling[key] = time.Now().Add(defaultQuotaCooldown)
++	calls := 0
++	pool.verify = func(context.Context, DialFunc) error {
++		calls++
++		return nil
++	}
++	pool.newExit = func(context.Context) (*exit, error) {
++		return freshExit("sweep-candidate", ip), nil
++	}
++	pool.revalidateCooling()
++	if calls != 1 {
++		t.Fatalf("verifier calls = %d, want 1", calls)
++	}
++	pool.mu.Lock()
++	_, parked := pool.cooling[key]
++	active := len(pool.active)
++	pool.mu.Unlock()
++	if parked {
++		t.Fatal("sweep did not clear the cooling entry")
++	}
++	if active != 1 {
++		t.Fatalf("active exits = %d, want 1 (admitted into free slot)", active)
++	}
++}
++
++func TestRevalidateCoolingSweepKeepsSpentCooling(t *testing.T) {
++	ip := netip.MustParseAddr("2a09:bac1:7680:28::1")
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	old := time.Now().Add(time.Minute)
++	pool.cooling[key] = old
++	calls := 0
++	pool.verify = func(context.Context, DialFunc) error {
++		calls++
++		return ErrEgressSpent
++	}
++	seq := 0
++	pool.newExit = func(context.Context) (*exit, error) {
++		seq++
++		return freshExit(fmt.Sprintf("sweep-%d", seq), ip), nil
++	}
++	before := time.Now()
++	pool.revalidateCooling()
++	if calls != 1 {
++		t.Fatalf("verifier calls = %d, want 1", calls)
++	}
++	pool.mu.Lock()
++	until, parked := pool.cooling[key]
++	pool.mu.Unlock()
++	if !parked {
++		t.Fatal("spent cooling entry was dropped")
++	}
++	if until.Before(before.Add(defaultQuotaCooldown - time.Minute)) {
++		t.Fatalf("spent cooling entry was not refreshed: %v", until)
++	}
++}
++
++func TestRecheckLoopSkipsWhenNoCooling(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	pool := testRecheckPool()
++	pool.ctx = ctx
++	pool.recheckInterval = 15 * time.Millisecond
++	var calls atomic.Int32
++	pool.newExit = func(context.Context) (*exit, error) {
++		calls.Add(1)
++		return freshExit("unexpected", netip.MustParseAddr("2a09:bac1:7680:28::1")), nil
++	}
++	done := make(chan struct{})
++	go func() { pool.recheckLoop(); close(done) }()
++	time.Sleep(80 * time.Millisecond)
++	cancel()
++	<-done
++	if calls.Load() != 0 {
++		t.Fatalf("no-cooling tick registered %d candidates, want 0", calls.Load())
++	}
++}
++
++func TestRecheckLoopRevalidatesCooling(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	pool := testRecheckPool()
++	pool.ctx = ctx
++	pool.size = 1
++	pool.recheckInterval = 15 * time.Millisecond
++	key := "2a09:bac1:7680:28::/64"
++	pool.cooling[key] = time.Now().Add(defaultQuotaCooldown)
++	pool.verify = func(context.Context, DialFunc) error { return nil }
++	pool.newExit = func(context.Context) (*exit, error) {
++		return freshExit("loop-candidate", netip.MustParseAddr("2a09:bac1:7680:28::1")), nil
++	}
++	done := make(chan struct{})
++	go func() { pool.recheckLoop(); close(done) }()
++	deadline := time.Now().Add(2 * time.Second)
++	for time.Now().Before(deadline) {
++		pool.mu.Lock()
++		_, parked := pool.cooling[key]
++		active := len(pool.active)
++		pool.mu.Unlock()
++		if !parked && active == 1 {
++			cancel()
++			<-done
++			return
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	cancel()
++	<-done
++	t.Fatal("recheckLoop did not revalidate the cooling entry in time")
 +}

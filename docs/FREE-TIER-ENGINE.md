@@ -216,8 +216,8 @@ WARP 不可用时每条请求都要先陪跑一次失败的匿名尝试才落到
 补丁 09 起的行为（旧版为固定 24h 且命中即丢弃）：
 
 - 冷却条目命中时先做带节流的 precheck 重验：`2xx` 立即清除冷却并接纳；429 保持/刷新短冷却；不确定错误保持冷却。人工封禁（`manual`）不自动重验。
-- 配额冷却默认 **15m**，由 `warp.quota_cooldown_seconds` 覆盖（0/缺省=900，上限 86400）；`Retry-After` 可延长、封顶 24h。
-- 同一冷却 `/64` 的重验最小间隔由 `warp.recheck_seconds` 控制（0/缺省=300，上限 86400）；重启后旧账本条目会重新获得重验机会。
+- 配额冷却默认 **5m**，由 `warp.quota_cooldown_seconds` 覆盖（0/缺省=300，上限 86400）；`Retry-After` 可延长、封顶 24h。
+- 后台定时重验扫描：每 `warp.recheck_seconds`（0/缺省=300，即 5 分钟）检查一次；**无冷却条目直接跳过**，有则最多做 `min(冷却数, 8)` 次串行注册+严格 precheck 重验冷却 `/64`（引擎只持久化前缀，不保存设备凭据，无法强制 Cloudflare 返回某个指定 `/64`，只能对抽到的冷却前缀验证）。2xx 立即清除冷却并尝试放回池子，429 保持/刷新短冷却；同时保留注册命中冷却条目时的按需重验。
 - `FreeUsageLimitError` 首次 429 仅标记可疑、不立即把出口烧进冷却；同一出口二次仍 429 才按配额短冷却。
 - WARP 启用但初始化失败（`g.warp == nil`，后台 `retryWARP` 重试中）时 `/healthz` 返回 **503** `status=degraded`、`issues` 含 `warp_init_failed`，并带 `warp: {status:"unavailable", state:"unavailable", active:0, size:<pool_size>, last_error:"..."}`，不再省略 `warp` 字段。
 

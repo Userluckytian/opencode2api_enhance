@@ -7,7 +7,7 @@
 
 **Goal:** 修复 OpenCode 免费层引擎把 `/64` 固定冷却 24h、冷却条目命中即丢弃不重验、以及 WARP 初始化失败被管理器显示成「运行中」的根因，使冷却条目可自动重验恢复、429 不再无脑烧 24h、状态如实可见。
 
-**Architecture:** 引擎侧新增本地补丁 `09-warp-cooldown-revalidation.patch`（在 `third_party/opencode2api-win/patches/` 体系内，不改上游）：冷却中的 `/64` 在遇到新注册候选时做带节流的 precheck 重验，通过即清除冷却；配额冷却从固定 24h 改为可配置短冷却（默认 15m）+ 重验节流（默认 5m）；`FreeUsageLimitError` 首次 429 仅标记可疑不立刻烧出口，二次仍 429 才短冷却；WARP 启用但池初始化失败时 `/healthz` 返回 degraded + `warp_init_failed`。管理器侧解析 503 body、把 WARP 不可用/冷却账本暴露到状态与前端，不再只剩「运行中」。
+**Architecture:** 引擎侧新增本地补丁 `09-warp-cooldown-revalidation.patch`（在 `third_party/opencode2api-win/patches/` 体系内，不改上游）：冷却中的 `/64` 在遇到新注册候选时做带节流的 precheck 重验，通过即清除冷却；配额冷却从固定 24h 改为可配置短冷却（默认 5m）+ 每 5 分钟后台扫描重验冷却条目（无冷却跳过，有则串行注册+precheck）；`FreeUsageLimitError` 首次 429 仅标记可疑不立刻烧出口，二次仍 429 才短冷却；WARP 启用但池初始化失败时 `/healthz` 返回 degraded + `warp_init_failed`。管理器侧解析 503 body、把 WARP 不可用/冷却账本暴露到状态与前端，不再只剩「运行中」。
 
 **Tech Stack:** Go（主仓库 Go 1.22；引擎 Go 1.24 源码快照 + 补丁）、React/TypeScript/Vite、现有引擎补丁与 CI 构建链。
 
@@ -110,13 +110,13 @@
 
 ```json
 "warp": {
-  "quota_cooldown_seconds": 900,
+  "quota_cooldown_seconds": 300,
   "recheck_seconds": 300
 }
 ```
 
-- `quota_cooldown_seconds`：配额 429 的默认冷却时长（秒）；缺省/0 = 900（15m）；负数报错；上限 86400（24h）；`Retry-After` 可延长但不超上限。
-- `recheck_seconds`：同一冷却 `/64` 两次重验的最小间隔（秒）；缺省/0 = 300（5m）；负数报错；上限 86400。
+- `quota_cooldown_seconds`：配额 429 的默认冷却时长（秒）；缺省/0 = 300（5m）；负数报错；上限 86400（24h）；`Retry-After` 可延长但不超上限。
+- `recheck_seconds`：后台重验扫描周期/同一冷却 `/64` 两次重验最小间隔（秒）；缺省/0 = 300（5m）；负数报错；上限 86400。每周期无冷却条目跳过；有则最多串行尝试 `min(冷却数, 8)` 次注册+严格 precheck（前缀随机，无法强制指定 `/64`）。
 - 管理器本阶段**不写**这两个字段（引擎按默认值生效）；旧引擎不认识它们也不会被写坏。
 
 ### 引擎 `/healthz` 新增/变化
@@ -159,7 +159,7 @@ WARP 配置启用但池初始化失败（`g.warp == nil`，后台 `retryWARP` �
 
 **行为：**
 
-1. **配置字段**：`WarpConfig` 增加 `QuotaCooldownSeconds int json:"quota_cooldown_seconds,omitempty"`、`RecheckSeconds int json:"recheck_seconds,omitempty"`；`Normalize()` 校验非负、0→默认、上限 86400。`Options` 增加 `QuotaCooldown time.Duration`、`RecheckInterval time.Duration`、`Verifier Verifier`；`newPool` 把 verifier 写入 `p.verify`，并保存 `quotaCooldown`/`recheckInterval` 默认 15m/5m。
+1. **配置字段**：`WarpConfig` 增加 `QuotaCooldownSeconds int json:"quota_cooldown_seconds,omitempty"`、`RecheckSeconds int json:"recheck_seconds,omitempty"`；`Normalize()` 校验非负、0→默认、上限 86400。`Options` 增加 `QuotaCooldown time.Duration`、`RecheckInterval time.Duration`、`Verifier Verifier`；`newPool` 把 verifier 写入 `p.verify`，并保存 `quotaCooldown`/`recheckInterval` 默认 5m/5m。
 2. **构建顺序/verifier 注入**：`RuntimeController.build` 改为先用 `warpPool=nil` 构造 `Gateway`，再调用 `selectWARP(cfg, deadline, gateway.verifyWARPEgress)` 创建/复用池，成功后把池挂到 `gateway.warp`；`selectWARP` 把 verifier 传进 `warp.Options`；复用已有池时仍调用 `SetVerifier`。保证**首次注册的 `createExit` 就有 verifier 可做重验**。
 3. **冷却条目重验**：`createExit` 中，候选 `key` 命中 `p.cooling` 且未过期时：
    - 若 `p.manual[key]` 为真 → 仍按原逻辑丢弃（人工封禁不自动解）；
@@ -170,7 +170,7 @@ WARP 配置启用但池初始化失败（`g.warp == nil`，后台 `retryWARP` �
      - 其他错误：保持冷却、更新 `lastRecheck`，丢弃候选；
    - 若 key 在 `p.reserved`（已有活跃出口）→ 仍直接丢弃，不重验；
    - 注意：普通新出口仍走原 `checkQuota`（`nil` 视为准入，不确定错误仍准入 unproven）；只有**冷却重验**要求严格 `2xx` 才清除冷却。
-4. **短冷却**：`quotaCooldownFor` 改为使用池配置的 `quotaCooldown`（默认 15m），`Retry-After` 可延长、封顶 24h；更新 `TestQuotaCooldownFixed24h` 为符合新语义的测试（默认 15m、Retry-After 延长、24h 封顶）。
+4. **短冷却**：`quotaCooldownFor` 改为使用池配置的 `quotaCooldown`（默认 5m），`Retry-After` 可延长、封顶 24h；更新 `TestQuotaCooldownFixed24h` 为符合新语义的测试（默认 5m、Retry-After 延长、24h 封顶）。
 5. **首次 FreeUsageLimitError 不烧出口**：`Pool.Report` 在 `status==429` 且 body 命中 free usage limit 标记（`freeusagelimiterror` / `free usage limit` / `usage limit reached`）且该 exit 尚无 quota strike 时：
    - 仅给 exit 打上「quota suspect」标记并返回，不 `penalize`、不退出 active 环；
    - 同一 exit 在未出现 2xx 前再次收到同类 429 → 按原路径 `penalize(..., penaltyQuota)`（短冷却）；
@@ -183,7 +183,7 @@ WARP 配置启用但池初始化失败（`g.warp == nil`，后台 `retryWARP` �
    - `TestCooledExitInconclusiveKeepsCooling`（其他 error 不清冷却）
    - `TestManualCoolingNotRevalidated`（manual 为 true 时不调用 verifier）
    - `TestCoolingRecheckThrottled`（同 key 间隔内不重复调用 verifier）
-   - `TestQuotaCooldownUsesConfiguredDuration`（默认 15m、Retry-After 延长、24h 封顶）
+   - `TestQuotaCooldownUsesConfiguredDuration`（默认 5m、Retry-After 延长、24h 封顶）
    - `TestFirstFreeUsageLimitKeepsExitActive` / `TestSecondFreeUsageLimitPenalizes` / `TestSuccessClearsQuotaStrike`
    - `TestHealthWarpInitFailed`（或 gateway 现有测试风格的 handler 测试：503 + issue + warp 字段）
 8. **补丁与构建链同步**：
@@ -335,7 +335,7 @@ WARP 配置启用但池初始化失败（`g.warp == nil`，后台 `retryWARP` �
 | 启动构建顺序调整（先 gateway 后 pool）引入 nil 解引用 | 保持 `gateway.warp` 字段；`New` 对 nil pool 已支持（`usesWARP` 检查 nil）；全量引擎单测 + 隔离启动验证；若失败回退为 `selectWARP` 后注入但保留旧行为并登记缺陷 |
 | 首次 FreeUsageLimit 不烧出口导致坏 `/64` 多被使用一次 | 同一出口第二次同类 429 立即短冷却退出；2xx 清标记；池内多出口时重试走下一个出口；单测覆盖三态 |
 | 旧账本含大量 24h 条目，重验逐个跑超时 | 单次 `createExit` 尝试次数有限，且重验只发生在新注册命中该 `/64` 时；最坏仍退回原有启动失败/后台重试，不会比现状更差；可通过配置缩短/延长 |
-| 上游真实冷却时长不确定（1h 还是 UTC 重置） | 重验机制不依赖猜测；默认 15m 冷却 + 5m 重验保证最迟在一个重验周期发现恢复；后续可按实测调 `quota_cooldown_seconds`/`recheck_seconds` |
+| 上游真实冷却时长不确定（1h 还是 UTC 重置） | 重验机制不依赖猜测；默认 5m 冷却 + 5m 定时扫描重验保证快速发现恢复；后续可按实测调 `quota_cooldown_seconds`/`recheck_seconds` |
 | 补丁/CI/SOURCE 不同步导致发版失败 | Task 1 验收第 2 条强制全链路校验；CI 源码断言 + 二进制 marker 双重检查 |
 | 生产仍处于无 WARP 状态直到部署 | 本阶段明确不部署；候选二进制与验收证据就绪后，由人类授权下阶段部署 |
 
@@ -390,3 +390,15 @@ WARP 配置启用但池初始化失败（`g.warp == nil`，后台 `retryWARP` �
 2. 浏览器打开 `http://127.0.0.1:40000/` OpenCode 页，确认：WARP 区块恢复显示、冷却账本计数/最早到期正确、失败态显示降级而非仅「运行中」。
 3. 观察生产 24h：日志出现 `revalidated ... restored` / `ready at`，真实请求 200；确认无异常 24h 大量写冷却。
 4. 若需回滚：恢复上一版引擎二进制（记录 SHA256/buildinfo）与旧 `config.json.warp-state.json` 备份，重启引擎。
+
+---
+
+## 追加修订（2026-12-28 09:44，用户要求）
+
+- 增加后台定时重验扫描 `recheckLoop`：每 `warp.recheck_seconds`（默认 300s）唤醒一次；无冷却条目直接跳过；有冷却则最多串行 `min(冷却数, 8)` 次新注册并对抽到的冷却 `/64` 做严格 precheck（2xx 清除冷却并尝试放回池子，429 保持/刷新短冷却）。引擎只持久化前缀、不保存设备凭据，无法强制 Cloudflare 返回指定 `/64`，只能对抽到的冷却前缀验证。
+- 配额冷却默认由 15m 简化为 5m（`quota_cooldown_seconds=300`）；保留 `recheck_seconds` 默认 300s。
+- 新增单测：`TestRevalidateCoolingSweepRestoresAndAdmits`、`TestRevalidateCoolingSweepKeepsSpentCooling`、`TestRecheckLoopSkipsWhenNoCooling`、`TestRecheckLoopRevalidatesCooling`。
+- 引擎全量测试：`go test -count=1 ./...` 通过（gateway ok 0.152s / protocol ok 0.054s / warp ok 12.44s）。
+- 候选二进制重建：`C:\Users\ASUS\AppData\Local\Temp\opencode2api-win-candidate.exe`，sha256 `CD90FAEC379D313B0F3272CB32DA55F2A29C2D9DB84164EEB1CEC97C5C5D1B8B`。
+- 隔离真机定时器验证（`recheck_seconds=2`、`quota_cooldown_seconds=5`、旧账本 52 条）：日志出现 `revalidated and restored at 2a09:bac5:6212:1250::1d3:12` 与 `still cooling after revalidation: WARP egress free-tier quota is spent`（`2a09:bac5:6211:1250::/64`），证明真实二进制按周期执行扫描。
+- 生产未动：PID 106616、状态 `ready, warp_active=4` 不变；临时目录/进程已清理。
