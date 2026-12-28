@@ -91,7 +91,8 @@ $PatchNames = @(
     "05-anonymous-concurrency.patch",
     "06-fallback-last.patch",
     "07-request-limit.patch",
-    "08-pool-lifecycle.patch"
+    "08-pool-lifecycle.patch",
+    "09-warp-cooldown-revalidation.patch"
 )
 
 function Invoke-Native {
@@ -183,24 +184,27 @@ function Test-FinalPatched {
     if (([regex]::Matches($cfgText, 'json:"registration_proxies')).Count -ne 1) { return $false }
     if (-not (Test-Marker $cfg "RegistrationProxies")) { return $false }
     if (-not (Test-Marker $cfg "MaxAnonymousConcurrency")) { return $false }
+    if (-not (Test-Marker $cfg "QuotaCooldownSeconds")) { return $false }
     $warpPool = Join-Path $SourceDir "internal\warp\pool.go"
     if (-not (Test-Marker $warpPool "RegistrarStat")) { return $false }
     if (-not (Test-Marker $warpPool "status == 403 && networkAnomaly(body)")) { return $false }
     if (-not (Test-Marker $warpPool "= 5 * time.Minute")) { return $false }
+    if (-not (Test-Marker $warpPool "checkQuotaStrict")) { return $false }
     if (-not (Test-Marker (Join-Path $SourceDir "internal\config\proxy.go") "func DirectNetwork")) { return $false }
     if (-not (Test-Marker (Join-Path $SourceDir "internal\gateway\pool.go") "primaryCandidate")) { return $false }
     if (-not (Test-Marker (Join-Path $SourceDir "internal\gateway\upstream.go") "acquireAnonymousRequest")) { return $false }
-    # 08 是最后一个补丁，完成态应能通过反向校验；未知补丁或只应用到 07 的目录
+    if (-not (Test-Marker (Join-Path $SourceDir "internal\gateway\health.go") "warp_init_failed")) { return $false }
+    # 09 是最后一个补丁，完成态应能通过反向校验；未知补丁或只应用到 08 的目录
     # 不会被误判为完成态。
-    $patch8 = Join-Path $Root "third_party\opencode2api-win\patches\08-pool-lifecycle.patch"
-    if (Test-Path -LiteralPath $patch8 -PathType Leaf) {
+    $patch9 = Join-Path $Root "third_party\opencode2api-win\patches\09-warp-cooldown-revalidation.patch"
+    if (Test-Path -LiteralPath $patch9 -PathType Leaf) {
         Push-Location $SourceDir
         try {
-            $rev8 = Invoke-Native -FilePath "git" -Arguments @("apply", "--reverse", "--check", $patch8)
+            $rev9 = Invoke-Native -FilePath "git" -Arguments @("apply", "--reverse", "--check", $patch9)
         } finally {
             Pop-Location
         }
-        if ($rev8.Code -ne 0) { return $false }
+        if ($rev9.Code -ne 0) { return $false }
     }
     return $true
 }
@@ -308,7 +312,7 @@ if ($missingPatches.Count -gt 0) {
 
 # 补丁按顺序叠加后，01/05 的上下文会被后续补丁改写，无法在最终树上单独
 # reverse-check；-SkipClone 复用“已完成态”时改用源码标记、registration_proxies
-# 唯一性与 08 补丁反向校验。
+# 唯一性与 09 补丁反向校验。
 $alreadyPatched = $SkipClone -and (Test-FinalPatched -SourceDir $src)
 if ($alreadyPatched) {
     Write-Host "[1b/3] 复用目录已是补丁完成态（源码标记与 registration_proxies 唯一性校验通过），跳过补丁应用"
@@ -358,6 +362,9 @@ Assert-Contains (Join-Path $src "internal\config\proxy.go") "func DirectNetwork"
 Assert-Contains $cfgFile "MaxAnonymousConcurrency" "补丁未生效：$cfgFile 里没有 MaxAnonymousConcurrency"
 Assert-Contains (Join-Path $src "internal\gateway\pool.go") "primaryCandidate" "补丁未生效：internal\gateway\pool.go 里没有 primaryCandidate"
 Assert-Contains (Join-Path $src "internal\gateway\upstream.go") "acquireAnonymousRequest" "补丁未生效：internal\gateway\upstream.go 里没有 acquireAnonymousRequest"
+Assert-Contains $cfgFile "QuotaCooldownSeconds" "补丁未生效：$cfgFile 里没有 QuotaCooldownSeconds（WARP 冷却配置未落盘）"
+Assert-Contains $warpPoolFile "checkQuotaStrict" "补丁未生效：$warpPoolFile 里没有 checkQuotaStrict（冷却重验未生效）"
+Assert-Contains (Join-Path $src "internal\gateway\health.go") "warp_init_failed" "补丁未生效：internal\gateway\health.go 里没有 warp_init_failed"
 
 # 版本来源：快照无 .git，不调用 git rev-parse；只有 clone 回退才在上面校验 HEAD。
 $sha = $Commit

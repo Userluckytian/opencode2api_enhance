@@ -29,7 +29,7 @@ v2.0.0 起，OpenCode 免费层不再由本仓库自研网关实现，改由**�
 `third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz`
 （SHA256 `e675f4b68667dbc274984d7d70baf873b4cb44f42eb389c2ef933eb343fa362c`，
 对应提交 `1a208acbda4346e9492a6ad5266a46b70b21642f`，标签 `v1.5.1-win.1`），
-再按显式顺序应用 `third_party/opencode2api-win/patches/` 下的 `01`–`08` 补丁。
+再按显式顺序应用 `third_party/opencode2api-win/patches/` 下的 `01`–`09` 补丁。
 上游血缘为 `jasonxu114514/opencode2api`（GPL-3.0）；历史分叉
 `wbi35772/opencode2api-win` 自 2026-11-25 起再次 404，仓库名与产物名
 `opencode2api-win` 保留，避免破坏脚本与打包路径。
@@ -74,7 +74,7 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch-free-tier-engine.ps1
 powershell -ExecutionPolicy Bypass -File scripts\fetch-free-tier-engine.ps1 -OutBin C:\tmp\opencode2api-win.exe
 ```
 
-脚本校验快照 SHA256、严格按 `01`–`08` 顺序检查/应用/反向检查补丁、校验源码
+脚本校验快照 SHA256、严格按 `01`–`09` 顺序检查/应用/反向检查补丁、校验源码
 标记，再以 `CGO_ENABLED=0`、`GOWORK=off`、`GOTOOLCHAIN=local`、`GOFLAGS=""`
 构建并安装到 `bin\opencode2api-win.exe`；构建后用 `go version -m` 核对
 `CGO_ENABLED=0` 与目标 `GOOS/GOARCH`，并打印源码基线（commit + snapshot
@@ -89,7 +89,7 @@ SHA256）、补丁清单、工具链版本与 buildinfo。任何补丁缺失、�
 
 CI（`.github/workflows/build-release.yml`）对四个目标交叉构建：
 `windows/amd64`、`linux/amd64`、`darwin/arm64`、`darwin/amd64`。流程与本地一致：
-校验快照 SHA256 → 显式 `01`..`08` 严格应用与反向检查 → 源码断言 → 在宿主平台
+校验快照 SHA256 → 显式 `01`..`09` 严格应用与反向检查 → 源码断言 → 在宿主平台
 运行引擎 `go test -count=1 ./...` → 交叉编译并核对 buildinfo → 从同一棵
 `engine-src` 导出 `opencode2api-win-source.tar.gz`，`COMMIT.txt` 记录快照/源码包/
 补丁/二进制 SHA256、工具链、目标与 buildinfo，随 Release 一起分发。
@@ -120,7 +120,7 @@ workflow 的显式补丁列表和文档，缺一不可。
 `vcs.revision=0082939cbd399d38ca1c7fbfca371d0a9c62bd9d`（`modified=true`）、
 `CGO_ENABLED=0`；二进制 SHA256 为
 `99A59CB257E4E4AA4F3EBFE81EE4E75FDF34A803873EC394FFB0CFA45D7A1965`。
-它**不是**本仓库 `1a208ac` + `01`..`08` 的候选构建，不能宣称与候选等价；
+它**不是**本仓库 `1a208ac` + `01`..`09` 的候选构建，不能宣称与候选等价；
 候选上线前必须完成配置/协议兼容验收（尤其 `DisallowUnknownFields` 字段集、
 `/healthz` 与代理/注册行为）并准备好回滚，不得直接覆盖。
 
@@ -210,16 +210,23 @@ WARP 不可用时每条请求都要先陪跑一次失败的匿名尝试才落到
 
 ### 出口冷却账本（为什么 WARP 起不来）
 
-引擎把被上游拒绝的公网出口写进一份 24h 黑名单，落盘在
+引擎把被上游拒绝的公网出口写进冷却账本，落盘在
 `<runtime>/free-tier/config.json.warp-state.json`（引擎路径规则 = `configPath + ".warp-state.json"`）。
-新注册的出口若落在已冷却的 `/64` 上会被判「already active or cooling down」，
-于是 **WARP 池永远起不来**，引擎退回无 WARP 模式（`/healthz` 里连 `warp` 字段都没有）。
+
+补丁 09 起的行为（旧版为固定 24h 且命中即丢弃）：
+
+- 冷却条目命中时先做带节流的 precheck 重验：`2xx` 立即清除冷却并接纳；429 保持/刷新短冷却；不确定错误保持冷却。人工封禁（`manual`）不自动重验。
+- 配额冷却默认 **15m**，由 `warp.quota_cooldown_seconds` 覆盖（0/缺省=900，上限 86400）；`Retry-After` 可延长、封顶 24h。
+- 同一冷却 `/64` 的重验最小间隔由 `warp.recheck_seconds` 控制（0/缺省=300，上限 86400）；重启后旧账本条目会重新获得重验机会。
+- `FreeUsageLimitError` 首次 429 仅标记可疑、不立即把出口烧进冷却；同一出口二次仍 429 才按配额短冷却。
+- WARP 启用但初始化失败（`g.warp == nil`，后台 `retryWARP` 重试中）时 `/healthz` 返回 **503** `status=degraded`、`issues` 含 `warp_init_failed`，并带 `warp: {status:"unavailable", state:"unavailable", active:0, size:<pool_size>, last_error:"..."}`，不再省略 `warp` 字段。
 
 面板「WARP 出口池」卡里的**「重置出口冷却」**按钮会删掉这份账本。语义边界：
 
 - **只清本地出口账本，不影响上游账号额度。** 免费额度是服务端按账号/session 记账的，
   重启引擎、换出口、换 key 都重置不了它。
 - 清完必须**重启引擎**才会重新注册出口（引擎只在启动时读该文件）。
+- 补丁 09 后正常无需手动清账本：引擎启动/补池时会对冷却条目做重验，上游恢复即可自动放行。
 
 > **为什么"换 IP / 换出口"重置不了额度、以及哪些维度理论上是可再生的**：
 > 见 [FREE-TIER-QUOTA-MODEL.md](FREE-TIER-QUOTA-MODEL.md)（额度记账维度与

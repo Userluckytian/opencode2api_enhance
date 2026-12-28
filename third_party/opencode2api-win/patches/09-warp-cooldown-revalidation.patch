@@ -1,0 +1,1106 @@
+diff --git a/internal/config/config.go b/internal/config/config.go
+index d245af1..3a85c09 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -105,6 +105,14 @@ type WarpConfig struct {
+ 	// `proxies` entry). Only HTTPS registration traffic goes through them; the
+ 	// WireGuard data plane still leaves from this host (see socks_udp).
+ 	RegistrationProxies []string `json:"registration_proxies,omitempty"`
++	// QuotaCooldownSeconds is the default cooldown applied to a /64 that
++	// answered the free-tier quota limit. Zero uses the built-in default
++	// (15 minutes). The upstream window is much shorter than the old fixed
++	// 24h, and cooling blocks are revalidated before they are discarded.
++	QuotaCooldownSeconds int `json:"quota_cooldown_seconds,omitempty"`
++	// RecheckSeconds is the minimum interval between revalidation probes for
++	// the same cooling /64. Zero uses the built-in default (5 minutes).
++	RecheckSeconds int `json:"recheck_seconds,omitempty"`
+ }
+ 
+ // Normalize fills the defaults and canonicalizes the stack name.
+@@ -123,6 +131,12 @@ func (w *WarpConfig) Normalize() error {
+ 	if w.PoolSize < 1 || w.PoolSize > 32 {
+ 		return errors.New("warp.pool_size must be between 1 and 32")
+ 	}
++	if w.QuotaCooldownSeconds < 0 || w.QuotaCooldownSeconds > 86400 {
++		return errors.New("warp.quota_cooldown_seconds must be between 0 and 86400")
++	}
++	if w.RecheckSeconds < 0 || w.RecheckSeconds > 86400 {
++		return errors.New("warp.recheck_seconds must be between 0 and 86400")
++	}
+ 	w.SourceIPv6 = strings.TrimSpace(w.SourceIPv6)
+ 	if w.SourceIPv6 != "" {
+ 		prefix, err := netip.ParsePrefix(w.SourceIPv6)
+diff --git a/internal/gateway/gateway.go b/internal/gateway/gateway.go
+index 845014a..9f803f2 100644
+--- a/internal/gateway/gateway.go
++++ b/internal/gateway/gateway.go
+@@ -84,7 +84,11 @@ type Gateway struct {
+ 	// warp, when non-nil, is the shared userspace WARP pool. Free-model
+ 	// traffic on the anonymous lane and the Zen key tier leaves through it
+ 	// instead of the configured proxies and transports.
+-	warp         *warp.Pool
++	warp *warp.Pool
++	// warpInitErr records why a configured WARP pool failed to initialize when
++	// the runtime fell back to serving without it. Health reports this as a
++	// degraded warp_init_failed state instead of silently omitting warp.
++	warpInitErr  string
+ 	catalog      *models.ModelCatalog
+ 	monitor      *telemetry.Metrics
+ 	availability *models.AvailabilityRegistry
+diff --git a/internal/gateway/health.go b/internal/gateway/health.go
+index d5d9ed1..111de8e 100644
+--- a/internal/gateway/health.go
++++ b/internal/gateway/health.go
+@@ -69,6 +69,9 @@ type healthWarp struct {
+ 	// Registrars attributes registrations to warp.registration_proxies entries
+ 	// so the manager can show per-node success/failure.
+ 	Registrars []warp.RegistrarStat `json:"registrars,omitempty"`
++	// LastError explains why a configured WARP pool failed to initialize and
++	// the runtime fell back to serving without it.
++	LastError string `json:"last_error,omitempty"`
+ }
+ 
+ // handleHealth reports readiness. It answers 503 while the model catalog is
+@@ -118,6 +121,18 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
+ 		} else if snapshot.PendingReplacements > 0 || snapshot.Refilling || snapshot.RefillPaused {
+ 			warpStatus.State = "recovering"
+ 		}
++	} else if g.cfg.Warp.Enabled {
++		// The operator asked for WARP but the pool failed to initialize at
++		// startup (the runtime is serving through the configured proxies and
++		// retrying in the background). Expose it as degraded rather than
++		// omitting the field, which made the manager show only "running".
++		warpStatus = &healthWarp{
++			Status:    "unavailable",
++			Stack:     g.cfg.Warp.Stack,
++			Size:      g.cfg.Warp.PoolSize,
++			State:     "unavailable",
++			LastError: g.warpInitErr,
++		}
+ 	}
+ 
+ 	modelStatus := "ready"
+@@ -146,9 +161,15 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
+ 	if zenKeys+goKeys == 0 && !g.cfg.Anonymous {
+ 		issues = append(issues, "no_upstream_keys")
+ 	}
+-	warpBlocking := g.warp != nil && warpActive == 0
+-	if warpBlocking {
+-		issues = append(issues, "warp_unavailable")
++	warpBlocking := false
++	if g.warp != nil {
++		warpBlocking = warpActive == 0
++		if warpBlocking {
++			issues = append(issues, "warp_unavailable")
++		}
++	} else if g.cfg.Warp.Enabled {
++		warpBlocking = true
++		issues = append(issues, "warp_init_failed")
+ 	}
+ 	// Proxies carry Go-tier traffic whenever Go keys exist, and every lane
+ 	// while WARP is off; free-model traffic alone does not need them.
+diff --git a/internal/gateway/health_warp_test.go b/internal/gateway/health_warp_test.go
+new file mode 100644
+index 0000000..e521def
+--- /dev/null
++++ b/internal/gateway/health_warp_test.go
+@@ -0,0 +1,86 @@
++package gateway
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"opencode2api/internal/config"
++	"opencode2api/internal/models"
++)
++
++func TestHealthReportsWarpInitFailed(t *testing.T) {
++	cachePath := filepath.Join(t.TempDir(), "models.catalog.json")
++	cache := fmt.Sprintf(`{"schema_version":4,"updated_at":%q,"zen":["deepseek-v4.1-flash-free"],"go":[],"native_protocols":{"zen":{"deepseek-v4.1-flash-free":"chat"},"go":{}},"unsupported":{"zen":{},"go":{}}}`,
++		time.Now().UTC().Format(time.RFC3339))
++	if err := os.WriteFile(cachePath, []byte(cache), 0o600); err != nil {
++		t.Fatalf("write cache: %v", err)
++	}
++	catalog := models.Catalog(config.TierZen, nil)
++	if err := catalog.LoadCache(cachePath); err != nil {
++		t.Fatalf("LoadCache: %v", err)
++	}
++	g := &Gateway{
++		cfg: config.Config{
++			Warp:      config.WarpConfig{Enabled: true, PoolSize: 4, Stack: "ipv6"},
++			Models:    config.ModelsConfig{RefreshSeconds: 300},
++			Anonymous: true,
++			Upstream:  config.UpstreamConfig{Anonymous: "https://opencode.ai/inference"},
++		},
++		catalog:     catalog,
++		zenNodes:    &upstreamNodes{},
++		goNodes:     &upstreamNodes{},
++		warpInitErr: "verify WARP ipv6 egress: context deadline exceeded",
++	}
++
++	rec := httptest.NewRecorder()
++	g.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
++	if rec.Code != http.StatusServiceUnavailable {
++		t.Fatalf("status code = %d, want 503; body=%s", rec.Code, rec.Body.String())
++	}
++	var body struct {
++		Status string   `json:"status"`
++		Ready  bool     `json:"ready"`
++		Issues []string `json:"issues"`
++		Warp   *struct {
++			Status    string `json:"status"`
++			State     string `json:"state"`
++			LastError string `json:"last_error"`
++			Active    int    `json:"active"`
++			Size      int    `json:"size"`
++		} `json:"warp"`
++	}
++	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
++		t.Fatalf("decode body: %v (%s)", err, rec.Body.String())
++	}
++	if body.Status != "degraded" {
++		t.Fatalf("status = %q, want degraded", body.Status)
++	}
++	if body.Ready {
++		t.Fatal("ready = true, want false")
++	}
++	found := false
++	for _, issue := range body.Issues {
++		if issue == "warp_init_failed" {
++			found = true
++		}
++	}
++	if !found {
++		t.Fatalf("issues = %v, want warp_init_failed", body.Issues)
++	}
++	if body.Warp == nil {
++		t.Fatal("warp field missing from degraded health response")
++	}
++	if body.Warp.Status != "unavailable" || body.Warp.State != "unavailable" || body.Warp.Active != 0 || body.Warp.Size != 4 {
++		t.Fatalf("warp = %+v, want unavailable state with configured size", *body.Warp)
++	}
++	if !strings.Contains(body.Warp.LastError, "verify WARP") {
++		t.Fatalf("warp.last_error = %q", body.Warp.LastError)
++	}
++}
+diff --git a/internal/gateway/runtime.go b/internal/gateway/runtime.go
+index 0f675a4..e257179 100644
+--- a/internal/gateway/runtime.go
++++ b/internal/gateway/runtime.go
+@@ -178,8 +178,8 @@ func RuntimeManager(root context.Context, configPath string, cfg config.Config,
+ 			manager.logger.Warn("WARP egress unavailable; starting without it", "component", "runtime", "event", "warp_startup_fallback", "error", err)
+ 		}
+ 		fallback := cfg
+-		fallback.Warp.Enabled = false
+-		runtime, err = manager.build(fallback, 0)
++		initErr := err
++		runtime, err = manager.buildWithOptions(fallback, 0, true, initErr)
+ 		if err == nil {
+ 			manager.retryWARP(cfg.Warp)
+ 		}
+@@ -236,26 +236,43 @@ func migrateAvailabilityPath(legacyPath, currentPath string) error {
+ // current runtime's availability registry while the Zen upstream is
+ // unchanged; otherwise it uses the registry persisted for the new upstream.
+ func (m *RuntimeController) build(cfg config.Config, warpDeadline time.Duration) (*gatewayRuntime, error) {
+-	warpPool, warpKey, warpCreated, err := m.selectWARP(cfg, warpDeadline)
++	return m.buildWithOptions(cfg, warpDeadline, false, nil)
++}
++
++// buildWithOptions builds a runtime. skipWARP builds a gateway without a WARP
++// pool while keeping cfg.Warp.Enabled true, so health can report the
++// configured-but-unavailable state (warp_init_failed + last_error) during the
++// startup fallback; warpInitErr carries the initialization error for that
++// report. The gateway is created first so its quota verifier can be installed
++// on the pool before the first synchronous registration, letting cooling
++// blocks be revalidated during startup as well.
++func (m *RuntimeController) buildWithOptions(cfg config.Config, warpDeadline time.Duration, skipWARP bool, warpInitErr error) (*gatewayRuntime, error) {
++	gateway, err := New(cfg, m.logger, m.monitor, nil)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	var warpPool *warp.Pool
++	var warpKey string
++	var warpCreated bool
++	if skipWARP {
++		if warpInitErr != nil {
++			gateway.warpInitErr = warpInitErr.Error()
++		}
++	} else {
++		warpPool, warpKey, warpCreated, err = m.selectWARP(cfg, warpDeadline, gateway.verifyWARPEgress)
++		if err != nil {
++			return nil, err
++		}
++		gateway.warp = warpPool
++		if warpPool != nil {
++			warpPool.SetVerifier(gateway.verifyWARPEgress)
++		}
++	}
+ 	discardWARP := func() {
+ 		if warpCreated && warpPool != nil {
+ 			warpPool.Close()
+ 		}
+ 	}
+-	gateway, err := New(cfg, m.logger, m.monitor, warpPool)
+-	if err != nil {
+-		discardWARP()
+-		return nil, err
+-	}
+-	// Install the registration-time quota precheck after New: the check rides
+-	// the gateway's free-tier request shape, and the pool outlives runtimes, so
+-	// a shared pool needs it re-installed on every build.
+-	if warpPool != nil {
+-		warpPool.SetVerifier(gateway.verifyWARPEgress)
+-	}
+ 	gateway.rotation = m.rotation
+ 	gateway.onGoOAuthUnauthorized = func(ctx context.Context, credential oauth.Credential) {
+ 		m.invalidateOAuth(ctx, credential)
+@@ -313,7 +330,7 @@ func (m *RuntimeController) build(cfg config.Config, warpDeadline time.Duration)
+ // returns no pool. A non-zero warpDeadline caps the registration wait, which
+ // lets an interactive config update fail fast instead of holding its HTTP
+ // request for a full Cloudflare registration window.
+-func (m *RuntimeController) selectWARP(cfg config.Config, warpDeadline time.Duration) (*warp.Pool, string, bool, error) {
++func (m *RuntimeController) selectWARP(cfg config.Config, warpDeadline time.Duration, verify warp.Verifier) (*warp.Pool, string, bool, error) {
+ 	if !cfg.Warp.Enabled {
+ 		return nil, "", false, nil
+ 	}
+@@ -348,7 +365,7 @@ func (m *RuntimeController) selectWARP(cfg config.Config, warpDeadline time.Dura
+ 	}
+ 	ctx, cancel := context.WithTimeout(m.root, timeout)
+ 	defer cancel()
+-	pool, err := warp.NewWithOptions(ctx, m.logger, warp.Options{Size: cfg.Warp.PoolSize, Stack: warp.Stack(cfg.Warp.Stack), SourceIPv6: source, RegistryProxy: registryProxyURL(cfg), RegistrationProxies: registrationProxyURLs(cfg), StatePath: warpStatePath(m.configPath), TUN: cfg.Warp.TUN, SocksUDP: cfg.Warp.SocksUDP})
++	pool, err := warp.NewWithOptions(ctx, m.logger, warp.Options{Size: cfg.Warp.PoolSize, Stack: warp.Stack(cfg.Warp.Stack), SourceIPv6: source, RegistryProxy: registryProxyURL(cfg), RegistrationProxies: registrationProxyURLs(cfg), StatePath: warpStatePath(m.configPath), TUN: cfg.Warp.TUN, SocksUDP: cfg.Warp.SocksUDP, QuotaCooldown: time.Duration(cfg.Warp.QuotaCooldownSeconds) * time.Second, RecheckInterval: time.Duration(cfg.Warp.RecheckSeconds) * time.Second, Verifier: verify})
+ 	if err != nil {
+ 		return nil, "", false, warpEgressError{err}
+ 	}
+diff --git a/internal/gateway/warp.go b/internal/gateway/warp.go
+index ed4fa64..2ba2165 100644
+--- a/internal/gateway/warp.go
++++ b/internal/gateway/warp.go
+@@ -223,9 +223,10 @@ func warpFailReason(err error) string {
+ // telemetry ("warp:<public address>").
+ //
+ // loud429 logs a 429 body at INFO for the anonymous lane. Every 429 is fed to
+-// the pool, which retires the exit on the first one: the free tier scopes the
+-// rejection to the public egress block, so repeating the same exit repeats it.
+-// The other lanes keep the line behind -debug because they do not act on it.
++// the pool: a FreeUsageLimitError first only marks the exit suspect so the
++// caller can retry with a rotated session/project identity, and a second hit
++// retires it; an ordinary 429 retires it immediately. The other lanes keep the
++// line behind -debug because they do not act on it.
+ func (g *Gateway) doWARPAttempt(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout time.Duration, loud429 bool, affinity string) (*http.Response, string, error) {
+ 	lease, err := g.warp.AcquireFor(ctx, affinity)
+ 	if err != nil {
+@@ -322,12 +323,12 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
+ 		// A title request gets one attempt: on failure it is answered locally.
+ 		limit = 1
+ 	}
+-	// A free-tier 429 is scoped to the exit's public /64: doWARPAttempt reports
+-	// it and the pool retires that exit on the first one. On top of that the
+-	// lane drops the conversation's pin and rotates the session id, so the
+-	// retry differs in both the exit and the identity. The old deferral kept
+-	// the exit and replayed it on the conversation's affinity, which repeated
+-	// the same 429 on the same /64 before moving on.
++	// A free-tier 429 is scoped to the exit's public /64 or the conversation's
++	// session/project bucket. doWARPAttempt reports it; the pool keeps the exit
++	// active on the first FreeUsageLimitError strike so the retry can test a
++	// rotated identity, and retires it only if the block answers again. On top
++	// of that the lane drops the conversation's pin and rotates the session and
++	// project ids so the retry differs in both identity and exit.
+ 	firstEventTimeout := time.Duration(g.cfg.Performance.FirstEventTimeoutSeconds) * time.Second
+ 	var lastResponse *http.Response
+ 	defer func() {
+@@ -416,11 +417,13 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
+ 				break
+ 			}
+ 			if status == http.StatusTooManyRequests {
+-				// doWARPAttempt already reported the 429, so the pool has
+-				// retired this exit and cooled its /64. Drop the conversation's
+-				// pin anyway: the retry must walk the remaining ring, not
+-				// repeat the spent exit through affinity. Rotating the session
+-				// covers a rejection that followed the conversation as well.
++				// doWARPAttempt reported the 429 to the pool. A first
++				// FreeUsageLimitError keeps the exit active for one rotated
++				// retry; any other 429 (or a second strike) retires it and
++				// cools its /64. Drop the conversation's pin anyway: the retry
++				// must walk the ring rather than repeat the suspect exit
++				// through affinity. Rotating the session covers a rejection
++				// that followed the conversation as well.
+ 				g.warp.Unbind(baseIDs.Session)
+ 				rotated := g.sessions.RotateIDs(baseIDs)
+ 				// A FreeUsageLimitError is not scoped to the session or the
+@@ -435,7 +438,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
+ 					rotated.Project = g.sessions.RotateProject(baseIDs.Project)
+ 					projectRotated = true
+ 				}
+-				g.logger.Info("free tier 429; rotating the session identity", "component", "upstream", "event", "session_identity_rotated", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "proxy", egress, "from_session", currentIDs.Session, "to_session", rotated.Session, "generation", g.sessions.Generation(baseIDs.Session), "from_project", currentIDs.Project, "to_project", rotated.Project, "project_rotated", projectRotated, "exit_retired", true)
++				g.logger.Info("free tier 429; rotating the session identity", "component", "upstream", "event", "session_identity_rotated", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "proxy", egress, "from_session", currentIDs.Session, "to_session", rotated.Session, "generation", g.sessions.Generation(baseIDs.Session), "from_project", currentIDs.Project, "to_project", rotated.Project, "project_rotated", projectRotated)
+ 				currentIDs = rotated
+ 				break
+ 			}
+diff --git a/internal/warp/exit.go b/internal/warp/exit.go
+index d86cd4a..a29d107 100644
+--- a/internal/warp/exit.go
++++ b/internal/warp/exit.go
+@@ -96,6 +96,10 @@ type exit struct {
+ 	retired   bool
+ 	closed    bool
+ 	penalty   penaltyKind
++	// quotaStrike is set by the first FreeUsageLimitError on this exit. The
++	// pool keeps the exit active for one retry on a rotated session/project
++	// identity; a second 429 without an intervening 2xx retires it.
++	quotaStrike bool
+ 	inFlight  int
+ 	lastOK    time.Time
+ 	closeOnce sync.Once
+@@ -638,9 +642,22 @@ func (e *exit) markSuccess(now time.Time) {
+ 	if now.After(e.lastOK) {
+ 		e.lastOK = now
+ 	}
++	e.quotaStrike = false
+ 	e.mu.Unlock()
+ }
+ 
++// markQuotaStrike records the first FreeUsageLimitError on this exit and
++// reports whether it was the first one (true = keep the exit for one retry).
++func (e *exit) markQuotaStrike() bool {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	if e.penalty != penaltyNone || e.quotaStrike {
++		return false
++	}
++	e.quotaStrike = true
++	return true
++}
++
+ // served reports whether this exit has ever answered a request with a 2xx.
+ func (e *exit) served() bool {
+ 	e.mu.Lock()
+@@ -698,10 +715,10 @@ func (e *exit) observe(status int, body []byte) (bool, string) {
+ 		}
+ 		return true, reason
+ 	}
+-	// A free-tier 429 is scoped to the egress address, not to the request, the
+-	// key or the session: retrying the same exit repeats it. Replace the exit
+-	// on the first one, as the instant-rotate deployment does, so the retry
+-	// draws a fresh outer source and a new public egress.
++	// A 429 normally retires the exit, but Pool.Report gives a
++	// FreeUsageLimitError one strike first (the quota often follows the
++	// session/project bucket). By the time observe sees the second one, the
++	// exit must be replaced so the retry draws a fresh outer source.
+ 	if status == http.StatusTooManyRequests {
+ 		return true, "HTTP 429"
+ 	}
+diff --git a/internal/warp/penalty_test.go b/internal/warp/penalty_test.go
+index d498e25..2228c8f 100644
+--- a/internal/warp/penalty_test.go
++++ b/internal/warp/penalty_test.go
+@@ -41,7 +41,7 @@ func TestQuotaPenaltyIsNotRestored(t *testing.T) {
+ 		t.Fatalf("quota-penalized exit was restored: active=%d", len(pool.active))
+ 	}
+ 	until, parked := pool.cooling[blocked.egressKey()]
+-	if !parked || until.Before(time.Now().Add(24*time.Hour-time.Minute)) {
++	if !parked || until.Before(time.Now().Add(defaultQuotaCooldown-time.Minute)) {
+ 		t.Fatalf("expected at least the base cooldown, got %v (parked=%v)", until, parked)
+ 	}
+ }
+@@ -65,16 +65,19 @@ func TestTransportPenaltyIsRestored(t *testing.T) {
+ 	}
+ }
+ 
+-func TestQuotaCooldownFixed24h(t *testing.T) {
+-	if got := quotaCooldownFor(1, 0); got != 24*time.Hour {
+-		t.Fatalf("fixed cooldown = %v want 24h", got)
++func TestQuotaCooldownConfiguredAndCapped(t *testing.T) {
++	if got := quotaCooldownFor(0, 0); got != defaultQuotaCooldown {
++		t.Fatalf("default cooldown = %v want %v", got, defaultQuotaCooldown)
+ 	}
+-	if got := quotaCooldownFor(1, 3*time.Hour); got != 24*time.Hour {
+-		t.Fatalf("quota cooldown stays fixed at 24h, got %v", got)
++	if got := quotaCooldownFor(10*time.Minute, 3*time.Hour); got != 3*time.Hour {
++		t.Fatalf("Retry-After should extend the quota cooldown, got %v", got)
+ 	}
+-	if got := quotaCooldownFor(1, 48*time.Hour); got != 24*time.Hour {
++	if got := quotaCooldownFor(10*time.Minute, 48*time.Hour); got != maxEgressCooldown {
+ 		t.Fatalf("Retry-After capped at 24h, got %v", got)
+ 	}
++	if got := quotaCooldownFor(2*time.Hour, 0); got != 2*time.Hour {
++		t.Fatalf("configured base = %v want 2h", got)
++	}
+ }
+ 
+ func TestRateLimitCooldownStaysShort(t *testing.T) {
+@@ -165,7 +168,7 @@ func TestPenalizeEgressRetiresHeldExit(t *testing.T) {
+ 		t.Fatalf("held exit still active: active=%d", len(pool.active))
+ 	}
+ 	until, parked := pool.cooling[held.egressKey()]
+-	if !parked || until.Before(time.Now().Add(24*time.Hour-time.Minute)) {
++	if !parked || until.Before(time.Now().Add(defaultQuotaCooldown-time.Minute)) {
+ 		t.Fatalf("held exit not parked for the quota window: %v (parked=%v)", until, parked)
+ 	}
+ }
+diff --git a/internal/warp/pool.go b/internal/warp/pool.go
+index 1ae7c8b..9db6b21 100644
+--- a/internal/warp/pool.go
++++ b/internal/warp/pool.go
+@@ -8,6 +8,7 @@ import (
+ 	"fmt"
+ 	"log/slog"
+ 	"net"
++	"net/http"
+ 	"net/netip"
+ 	"net/url"
+ 	"os"
+@@ -26,10 +27,16 @@ const DefaultPoolSize = 4
+ // floor is kept above one replacement's worth of headroom.
+ const maxPreload = 12
+ 
+-// egressCooldown keeps a public /64 (or IPv4 /32) that the upstream has
+-// rejected out of the pool for this long. The free tier scopes its quota to
+-// that block, so a new tunnel inside it would only repeat the same answer.
+-const egressCooldown = 24 * time.Hour
++// defaultQuotaCooldown is how long a public /64 (or IPv4 /32) that answered the
++// free-tier quota limit stays out of rotation before it is revalidated. The
++// upstream window is much shorter than the old fixed 24h; cooling entries are
++// rechecked on registration so recovery does not have to wait for this timer.
++const defaultQuotaCooldown = 15 * time.Minute
++
++// defaultRecheckInterval is the minimum spacing between revalidation probes of
++// the same cooling block. It keeps stale legacy 24h entries from probing the
++// upstream on every single registration attempt.
++const defaultRecheckInterval = 5 * time.Minute
+ 
+ // maxEgressCooldown caps an upstream Retry-After. A free-tier window is hours
+ // long, and honoring an absurd header (or a clock skew) must not park a block
+@@ -177,6 +184,10 @@ type Pool struct {
+ 	// before the gateway existed. It is installed after construction because
+ 	// the check runs through the gateway's free-tier request shape.
+ 	verify Verifier
++	// quotaCooldown and recheckInterval control how long a spent /64 is parked
++	// and how often a cooling block is revalidated before being discarded.
++	quotaCooldown   time.Duration
++	recheckInterval time.Duration
+ 	// relay is the shared SOCKS5 UDP circuit breaker; nil when the outer UDP
+ 	// goes direct.
+ 	relay *relayGuard
+@@ -195,7 +206,11 @@ type Pool struct {
+ 	cooling       map[string]time.Time
+ 	manual        map[string]bool
+ 	falsePositive map[string]bool
+-	changed       chan struct{}
++	// lastRecheck records the last time a cooling /64 was probed. It is
++	// in-memory only: a restart re-probes legacy entries so a stale 24h ledger
++	// from an older build heals on the first startup.
++	lastRecheck map[string]time.Time
++	changed     chan struct{}
+ 	closed        bool
+ 	refilling     bool
+ 	scaling       bool
+@@ -301,6 +316,15 @@ type Options struct {
+ 	// restart does not register the same spent /64 again. Empty disables
+ 	// persistence.
+ 	StatePath string
++	// QuotaCooldown overrides the default quota cooldown (15m). Zero uses the
++	// built-in default.
++	QuotaCooldown time.Duration
++	// RecheckInterval overrides the default revalidation interval (5m). Zero
++	// uses the built-in default.
++	RecheckInterval time.Duration
++	// Verifier, when set, is installed before the first registration so a
++	// cooling block can be revalidated during startup as well.
++	Verifier Verifier
+ }
+ 
+ // NewWithOptions creates a WARP pool whose exits use the selected IP stack and,
+@@ -343,7 +367,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
+ 		relay = &parsed
+ 		guard = newRelayGuard(formatter)
+ 	}
+-	pool, err := newPool(ctx, formatter, size, opts.StatePath, func(ctx context.Context) (*exit, error) {
++	pool, err := newPoolWithSettings(ctx, formatter, size, opts.StatePath, func(ctx context.Context) (*exit, error) {
+ 		if guard != nil {
+ 			if err := guard.acquire(); err != nil {
+ 				return nil, err
+@@ -383,7 +407,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
+ 			guard.success()
+ 		}
+ 		return candidate, nil
+-	})
++	}, opts.QuotaCooldown, opts.RecheckInterval, opts.Verifier)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -417,9 +441,25 @@ func randomSource(prefix netip.Prefix) (netip.Addr, error) {
+ }
+ 
+ func newPool(ctx context.Context, log logger, size int, statePath string, create func(context.Context) (*exit, error)) (*Pool, error) {
++	return newPoolWithSettings(ctx, log, size, statePath, create, 0, 0, nil)
++}
++
++func newPoolWithSettings(ctx context.Context, log logger, size int, statePath string, create func(context.Context) (*exit, error), quotaCooldown, recheckInterval time.Duration, verify Verifier) (*Pool, error) {
+ 	if size <= 0 {
+ 		size = DefaultPoolSize
+ 	}
++	if quotaCooldown <= 0 {
++		quotaCooldown = defaultQuotaCooldown
++	}
++	if quotaCooldown > maxEgressCooldown {
++		quotaCooldown = maxEgressCooldown
++	}
++	if recheckInterval <= 0 {
++		recheckInterval = defaultRecheckInterval
++	}
++	if recheckInterval > maxEgressCooldown {
++		recheckInterval = maxEgressCooldown
++	}
+ 	// Keep the whole pool warm, capped at maxPreload, so a burst finds ready
+ 	// exits instead of paying for registrations while requests queue. The first
+ 	// exit is synchronous and gates readiness; the rest register in the
+@@ -433,18 +473,22 @@ func newPool(ctx context.Context, log logger, size int, statePath string, create
+ 	poolCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+ 	cooling, manual := loadPenalties(statePath)
+ 	p := &Pool{
+-		ctx:       poolCtx,
+-		cancel:    cancel,
+-		logger:    log,
+-		size:      size,
+-		preload:   preload,
+-		statePath: statePath,
+-		newExit:   create,
+-		reserved:  make(map[string]bool),
+-		affinity:  make(map[string]*exit),
+-		cooling:   cooling,
+-		manual:    manual,
+-		changed:   make(chan struct{}),
++		ctx:             poolCtx,
++		cancel:          cancel,
++		logger:          log,
++		size:            size,
++		preload:         preload,
++		statePath:       statePath,
++		newExit:         create,
++		verify:          verify,
++		quotaCooldown:   quotaCooldown,
++		recheckInterval: recheckInterval,
++		reserved:        make(map[string]bool),
++		affinity:        make(map[string]*exit),
++		cooling:         cooling,
++		manual:          manual,
++		lastRecheck:     make(map[string]time.Time),
++		changed:         make(chan struct{}),
+ 	}
+ 	if log != nil && len(p.cooling) > 0 {
+ 		log.Infof("OpenCode WARP inherited %d spent egress block(s) from %s", len(p.cooling), statePath)
+@@ -721,6 +765,31 @@ func (p *Pool) checkQuota(ctx context.Context, e *exit) error {
+ 	}
+ }
+ 
++// errRecheckUnavailable marks a revalidation that could not run because no
++// verifier is installed; callers keep the cooling entry untouched.
++var errRecheckUnavailable = errors.New("WARP quota recheck unavailable")
++
++// checkQuotaStrict runs the verifier without admitting inconclusive outcomes.
++// A cooling block is only cleared on a real 2xx; ErrEgressSpent and any probe
++// error leave the cooldown in place.
++func (p *Pool) checkQuotaStrict(ctx context.Context, e *exit) error {
++	p.mu.Lock()
++	verify := p.verify
++	p.mu.Unlock()
++	if verify == nil {
++		return errRecheckUnavailable
++	}
++	err := verify(ctx, e.dialContext)
++	if err == nil {
++		e.markSuccess(time.Now())
++		return nil
++	}
++	if errors.Is(err, ErrEgressSpent) {
++		return ErrEgressSpent
++	}
++	return err
++}
++
+ // quarantine writes a spent public block off for the fixed quota cooldown and
+ // closes the rejected candidate. The exit never joins the ring, so no live
+ // request pays an attempt on it.
+@@ -742,13 +811,23 @@ func (p *Pool) quarantine(e *exit, until time.Time) {
+ }
+ 
+ // Report feeds one upstream response back into the pool. retryAfter, when the
+-// upstream sent one, lengthens the egress cooldown: the free-tier window is
+-// scoped to the public block and lasts hours, so parking the block for the
+-// header's duration keeps the pool from rotating back into a spent /64.
++// upstream sent one, lengthens the egress cooldown. A FreeUsageLimitError on
++// the first hit only marks the exit suspect: the quota is often scoped to the
++// session/project bucket, so the caller gets one retry on a rotated identity
++// before the exit is cooled. A second hit without an intervening 2xx retires
++// the exit for the configured quota cooldown.
+ func (p *Pool) Report(lease *Lease, status int, body []byte, retryAfter time.Duration) {
+ 	if lease == nil || lease.exit == nil {
+ 		return
+ 	}
++	if status == http.StatusTooManyRequests && freeUsageLimitBody(body) {
++		if lease.exit.markQuotaStrike() {
++			if p.logger != nil {
++				p.logger.Warnf("OpenCode WARP egress %s answered FreeUsageLimitError; keeping it active for one retry", lease.exit.egress)
++			}
++			return
++		}
++	}
+ 	rotate, reason := lease.exit.observe(status, body)
+ 	if !rotate {
+ 		if status >= 200 && status < 300 {
+@@ -759,6 +838,18 @@ func (p *Pool) Report(lease *Lease, status int, body []byte, retryAfter time.Dur
+ 	p.penalize(lease.exit, reason, retryAfter, classifyPenalty(status, body))
+ }
+ 
++// freeUsageLimitBody reports whether the upstream body is the free-tier quota
++// rejection (rather than a generic burst rate limit).
++func freeUsageLimitBody(body []byte) bool {
++	text := strings.ToLower(string(body))
++	for _, marker := range []string{"freeusagelimiterror", "free usage limit", "usage limit reached"} {
++		if strings.Contains(text, marker) {
++			return true
++		}
++	}
++	return false
++}
++
+ // PenalizeEgress parks the active exit whose public egress key is key. A 429
+ // can be held back while the caller validates whether it follows the session
+ // or the exit; when the rotated session is rejected too, this retires the held
+@@ -811,10 +902,14 @@ func classifyPenalty(status int, body []byte) penaltyKind {
+ 	return penaltyQuota
+ }
+ 
+-// quotaCooldownFor returns a fixed 24h cooldown for quota 429. Retry-After
+-// can extend it, but never past maxEgressCooldown (24h). No escalation.
+-func quotaCooldownFor(_ int, retryAfter time.Duration) time.Duration {
+-	cooldown := egressCooldown
++// quotaCooldownFor applies the configured base cooldown for quota 429 and lets
++// Retry-After extend it, capped at maxEgressCooldown (24h). A non-positive base
++// falls back to the built-in 15m default.
++func quotaCooldownFor(base, retryAfter time.Duration) time.Duration {
++	if base <= 0 {
++		base = defaultQuotaCooldown
++	}
++	cooldown := base
+ 	if retryAfter > cooldown {
+ 		cooldown = retryAfter
+ 	}
+@@ -824,6 +919,10 @@ func quotaCooldownFor(_ int, retryAfter time.Duration) time.Duration {
+ 	return cooldown
+ }
+ 
++func (p *Pool) quotaCooldownDuration(retryAfter time.Duration) time.Duration {
++	return quotaCooldownFor(p.quotaCooldown, retryAfter)
++}
++
+ // rateLimitCooldownFor keeps an ordinary rate limit short. A Retry-After may
+ // stretch it, but not into the quota range.
+ func rateLimitCooldownFor(retryAfter time.Duration) time.Duration {
+@@ -940,7 +1039,7 @@ func (p *Pool) penalize(bad *exit, reason string, retryAfter time.Duration, kind
+ 	cooldown := transportCooldown
+ 	switch kind {
+ 	case penaltyQuota:
+-		cooldown = quotaCooldownFor(1, retryAfter)
++		cooldown = p.quotaCooldownDuration(retryAfter)
+ 	case penaltyRateLimit:
+ 		cooldown = rateLimitCooldownFor(retryAfter)
+ 	}
+@@ -1359,18 +1458,73 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
+ 			if !until.After(now) {
+ 				delete(p.cooling, subnet)
+ 				delete(p.manual, subnet)
++				delete(p.lastRecheck, subnet)
++			}
++		}
++		if p.lastRecheck == nil {
++			p.lastRecheck = make(map[string]time.Time)
++		}
++		reserved := key != "" && p.reserved[key]
++		coolingActive := key != "" && p.cooling[key].After(now)
++		manual := key != "" && p.manual[key]
++		recheckDue := false
++		if coolingActive && !manual && !reserved {
++			last := p.lastRecheck[key]
++			interval := p.recheckInterval
++			if interval <= 0 {
++				interval = defaultRecheckInterval
+ 			}
++			recheckDue = last.IsZero() || now.Sub(last) >= interval
+ 		}
+-		usable := key != "" && !p.reserved[key] && !p.cooling[key].After(now)
++		usable := key != "" && !reserved && (!coolingActive || recheckDue)
+ 		if usable {
+ 			p.reserved[key] = true
++			if coolingActive {
++				p.lastRecheck[key] = now
++			}
+ 		}
++		revalidating := usable && coolingActive
+ 		p.mu.Unlock()
+ 		if usable {
++			if revalidating {
++				if err := p.checkQuotaStrict(ctx, candidate); err != nil {
++					p.mu.Lock()
++					delete(p.reserved, key)
++					if errors.Is(err, ErrEgressSpent) {
++						// Fresh confirmation that the block is still spent:
++						// replace any legacy 24h entry with the configured
++						// short cooldown. The next recheck is still governed
++						// by recheckInterval.
++						p.cooling[key] = time.Now().Add(p.quotaCooldownDuration(0))
++					}
++					p.mu.Unlock()
++					if errors.Is(err, ErrEgressSpent) {
++						p.saveCooling()
++						lastErr = fmt.Errorf("%w: %s", err, key)
++					} else {
++						lastErr = fmt.Errorf("%w: %s", errDuplicateEgress, key)
++					}
++					if p.logger != nil {
++						p.logger.Warnf("Discarding cooled WARP exit %s: revalidation failed: %v", candidate.id, err)
++					}
++					candidate.close()
++					continue
++				}
++				p.mu.Lock()
++				delete(p.cooling, key)
++				delete(p.manual, key)
++				delete(p.lastRecheck, key)
++				p.mu.Unlock()
++				p.saveCooling()
++				if p.logger != nil {
++					p.logger.Infof("OpenCode WARP/%s egress %s revalidated and restored at %s", candidate.stack, candidate.id, candidate.egress)
++				}
++				return candidate, nil
++			}
+ 			if err := p.checkQuota(ctx, candidate); err != nil {
+ 				// The block answered the free-tier quota limit before any
+ 				// client saw it: park it and register a fresh /64 instead.
+-				p.quarantine(candidate, time.Now().Add(quotaCooldownFor(0, 0)))
++				p.quarantine(candidate, time.Now().Add(p.quotaCooldownDuration(0)))
+ 				lastErr = fmt.Errorf("%w: %s", err, key)
+ 				continue
+ 			}
+diff --git a/internal/warp/pool_test.go b/internal/warp/pool_test.go
+index 58cb84d..9420522 100644
+--- a/internal/warp/pool_test.go
++++ b/internal/warp/pool_test.go
+@@ -131,7 +131,7 @@ func TestCreateExitQuarantinesSpentEgress(t *testing.T) {
+ 	until, parked := pool.cooling[spent.egressKey()]
+ 	_, reserved := pool.reserved[spent.egressKey()]
+ 	pool.mu.Unlock()
+-	if !parked || !until.After(time.Now().Add(23*time.Hour)) {
++	if !parked || !until.After(time.Now().Add(defaultQuotaCooldown-time.Minute)) {
+ 		t.Fatalf("spent block not quarantined for the quota cooldown: %v (parked=%t)", until, parked)
+ 	}
+ 	if reserved {
+diff --git a/internal/warp/recheck_test.go b/internal/warp/recheck_test.go
+new file mode 100644
+index 0000000..178ed70
+--- /dev/null
++++ b/internal/warp/recheck_test.go
+@@ -0,0 +1,294 @@
++package warp
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func testRecheckPool() *Pool {
++	return &Pool{
++		ctx:         context.Background(),
++		size:        4,
++		reserved:    make(map[string]bool),
++		cooling:     make(map[string]time.Time),
++		manual:      make(map[string]bool),
++		lastRecheck: make(map[string]time.Time),
++		changed:     make(chan struct{}),
++	}
++}
++
++func freshExit(id string, ip netip.Addr) *exit {
++	return &exit{id: id, egress: ip, stack: StackIPv6}
++}
++
++func TestCooledExitRevalidatedOnSuccess(t *testing.T) {
++	ip := netip.MustParseAddr("2a09:bac1:7680:28::1")
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	pool.cooling[key] = time.Now().Add(24 * time.Hour)
++
++	calls := 0
++	pool.verify = func(context.Context, DialFunc) error {
++		calls++
++		return nil
++	}
++	candidate := freshExit("cand", ip)
++	pool.newExit = func(context.Context) (*exit, error) { return candidate, nil }
++
++	got, err := pool.createExit(context.Background())
++	if err != nil {
++		t.Fatalf("createExit: %v", err)
++	}
++	if got != candidate {
++		t.Fatalf("admitted %q; want revalidated candidate", got.id)
++	}
++	if calls != 1 {
++		t.Fatalf("verifier calls = %d, want 1", calls)
++	}
++	pool.mu.Lock()
++	_, parked := pool.cooling[key]
++	reserved := pool.reserved[key]
++	_, tracked := pool.lastRecheck[key]
++	pool.mu.Unlock()
++	if parked {
++		t.Fatal("revalidated cooling entry was not cleared")
++	}
++	if !reserved {
++		t.Fatal("revalidated candidate did not hold its reservation")
++	}
++	if tracked {
++		t.Fatal("revalidated entry kept its recheck timestamp")
++	}
++}
++
++func TestCooledExitKeptOnSpent(t *testing.T) {
++	ip := netip.MustParseAddr("2a09:bac1:7680:28::1")
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	pool.cooling[key] = time.Now().Add(24 * time.Hour)
++
++	calls := 0
++	pool.verify = func(context.Context, DialFunc) error {
++		calls++
++		return fmt.Errorf("%w: HTTP 429 FreeUsageLimitError", ErrEgressSpent)
++	}
++	seq := 0
++	pool.newExit = func(context.Context) (*exit, error) {
++		seq++
++		return freshExit(fmt.Sprintf("cand-%d", seq), ip), nil
++	}
++
++	before := time.Now()
++	_, err := pool.createExit(context.Background())
++	if err == nil {
++		t.Fatal("createExit succeeded for a spent cooling block")
++	}
++	if calls != 1 {
++		t.Fatalf("verifier calls = %d, want 1 (throttled within the same createExit)", calls)
++	}
++	pool.mu.Lock()
++	until, parked := pool.cooling[key]
++	_, reserved := pool.reserved[key]
++	pool.mu.Unlock()
++	if !parked {
++		t.Fatal("spent cooling entry was dropped")
++	}
++	if until.Before(before.Add(defaultQuotaCooldown-time.Minute)) || until.After(before.Add(defaultQuotaCooldown+time.Minute)) {
++		t.Fatalf("spent cooling entry not refreshed to the short cooldown: %v", until)
++	}
++	if reserved {
++		t.Fatal("spent cooling candidate kept its reservation")
++	}
++}
++
++func TestCooledExitInconclusiveKeepsCooling(t *testing.T) {
++	ip := netip.MustParseAddr("2a09:bac1:7680:28::1")
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	original := time.Now().Add(2 * time.Hour)
++	pool.cooling[key] = original
++
++	calls := 0
++	pool.verify = func(context.Context, DialFunc) error {
++		calls++
++		return errors.New("probe timeout")
++	}
++	seq := 0
++	pool.newExit = func(context.Context) (*exit, error) {
++		seq++
++		return freshExit(fmt.Sprintf("cand-%d", seq), ip), nil
++	}
++
++	if _, err := pool.createExit(context.Background()); err == nil {
++		t.Fatal("createExit succeeded on an inconclusive recheck")
++	}
++	if calls != 1 {
++		t.Fatalf("verifier calls = %d, want 1", calls)
++	}
++	pool.mu.Lock()
++	until, parked := pool.cooling[key]
++	_, reserved := pool.reserved[key]
++	pool.mu.Unlock()
++	if !parked || !until.Equal(original) {
++		t.Fatalf("inconclusive recheck changed the cooling entry: %v want %v (parked=%v)", until, original, parked)
++	}
++	if reserved {
++		t.Fatal("inconclusive cooling candidate kept its reservation")
++	}
++}
++
++func TestManualCoolingNotRevalidated(t *testing.T) {
++	ip := netip.MustParseAddr("2a09:bac1:7680:28::1")
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	original := time.Now().Add(2 * time.Hour)
++	pool.cooling[key] = original
++	pool.manual[key] = true
++
++	calls := 0
++	pool.verify = func(context.Context, DialFunc) error {
++		calls++
++		return nil
++	}
++	pool.newExit = func(context.Context) (*exit, error) {
++		return freshExit("cand", ip), nil
++	}
++
++	if _, err := pool.createExit(context.Background()); err == nil {
++		t.Fatal("createExit admitted a manually banned block")
++	}
++	if calls != 0 {
++		t.Fatalf("verifier called %d times for a manual ban, want 0", calls)
++	}
++	pool.mu.Lock()
++	until, parked := pool.cooling[key]
++	manual := pool.manual[key]
++	pool.mu.Unlock()
++	if !parked || !until.Equal(original) || !manual {
++		t.Fatalf("manual ban changed: until=%v parked=%v manual=%v", until, parked, manual)
++	}
++}
++
++func TestCoolingRecheckThrottled(t *testing.T) {
++	ip := netip.MustParseAddr("2a09:bac1:7680:28::1")
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	pool.cooling[key] = time.Now().Add(2 * time.Hour)
++	pool.recheckInterval = 10 * time.Minute
++
++	calls := 0
++	pool.verify = func(context.Context, DialFunc) error {
++		calls++
++		return errors.New("probe timeout")
++	}
++	seq := 0
++	pool.newExit = func(context.Context) (*exit, error) {
++		seq++
++		return freshExit(fmt.Sprintf("cand-%d", seq), ip), nil
++	}
++
++	if _, err := pool.createExit(context.Background()); err == nil {
++		t.Fatal("first createExit unexpectedly succeeded")
++	}
++	if calls != 1 {
++		t.Fatalf("after first createExit verifier calls = %d, want 1", calls)
++	}
++	if _, err := pool.createExit(context.Background()); err == nil {
++		t.Fatal("second createExit unexpectedly succeeded")
++	}
++	if calls != 1 {
++		t.Fatalf("recheck was not throttled: verifier calls = %d, want 1", calls)
++	}
++}
++
++func TestFirstFreeUsageLimitKeepsExitActive(t *testing.T) {
++	ex := testExit()
++	pool := testPool("", ex)
++	pool.active = []*exit{ex}
++	lease := &Lease{pool: pool, exit: ex}
++	body := []byte(`{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`)
++
++	pool.Report(lease, http.StatusTooManyRequests, body, 0)
++	pool.mu.Lock()
++	active := len(pool.active)
++	_, parked := pool.cooling[ex.egressKey()]
++	pool.mu.Unlock()
++	if active != 1 || parked {
++		t.Fatalf("first FreeUsageLimitError retired the exit: active=%d parked=%v", active, parked)
++	}
++
++	pool.Report(lease, http.StatusTooManyRequests, body, 0)
++	pool.wait.Wait()
++	pool.mu.Lock()
++	active = len(pool.active)
++	until, parked := pool.cooling[ex.egressKey()]
++	pool.mu.Unlock()
++	if active != 0 {
++		t.Fatalf("second FreeUsageLimitError kept the exit active: active=%d", active)
++	}
++	if !parked || !until.After(time.Now().Add(defaultQuotaCooldown-time.Minute)) {
++		t.Fatalf("second FreeUsageLimitError did not cool the exit: until=%v parked=%v", until, parked)
++	}
++}
++
++func TestSuccessClearsQuotaStrike(t *testing.T) {
++	ex := testExit()
++	pool := testPool("", ex)
++	pool.active = []*exit{ex}
++	lease := &Lease{pool: pool, exit: ex}
++	body := []byte(`{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`)
++
++	pool.Report(lease, http.StatusTooManyRequests, body, 0)
++	pool.Report(lease, http.StatusOK, []byte(`{}`), 0)
++	pool.Report(lease, http.StatusTooManyRequests, body, 0)
++	pool.mu.Lock()
++	active := len(pool.active)
++	pool.mu.Unlock()
++	if active != 1 {
++		t.Fatalf("2xx did not clear the quota strike: active=%d", active)
++	}
++}
++
++func TestNewPoolRevalidatesCoolingDuringStartup(t *testing.T) {
++	statePath := filepath.Join(t.TempDir(), "warp-state.json")
++	key := "2a09:bac1:7680:28::/64"
++	state := fmt.Sprintf(`{"cooling":{%q:%q}}`, key, time.Now().Add(24*time.Hour).Format(time.RFC3339Nano))
++	if err := os.WriteFile(statePath, []byte(state), 0o600); err != nil {
++		t.Fatalf("write state: %v", err)
++	}
++
++	calls := 0
++	verify := func(context.Context, DialFunc) error {
++		calls++
++		return nil
++	}
++	create := func(context.Context) (*exit, error) {
++		return freshExit("startup-candidate", netip.MustParseAddr("2a09:bac1:7680:28::1")), nil
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	pool, err := newPoolWithSettings(ctx, nil, 1, statePath, create, 0, 0, verify)
++	if err != nil {
++		t.Fatalf("newPoolWithSettings: %v", err)
++	}
++	defer pool.Close()
++	if calls != 1 {
++		t.Fatalf("verifier calls = %d, want 1 (startup revalidation)", calls)
++	}
++	if len(pool.active) != 1 {
++		t.Fatalf("active exits = %d, want 1", len(pool.active))
++	}
++	pool.mu.Lock()
++	_, parked := pool.cooling[key]
++	pool.mu.Unlock()
++	if parked {
++		t.Fatal("startup revalidation did not clear the cooling entry")
++	}
++}

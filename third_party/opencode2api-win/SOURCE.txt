@@ -115,9 +115,19 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
    作用    : 修复节点池生命周期问题；脚本与 CI 要求该补丁存在且和 01..07
              一起按顺序应用，缺失或出现未登记补丁都会直接失败。
 
-   适用    : 八个补丁按名称顺序 01..08 应用后再测试/编译；CI 会把补丁应用到
+   文件 9  : patches/09-warp-cooldown-revalidation.patch
+   改动    : internal/config/config.go（quota_cooldown_seconds / recheck_seconds）
+             internal/warp/pool.go、exit.go（冷却 /64 重验、短冷却、首次 FreeUsageLimit 不烧出口）
+             internal/gateway/runtime.go、gateway.go、health.go、warp.go（verifier 启动期注入、warp_init_failed 状态）
+             internal/warp/recheck_test.go、internal/gateway/health_warp_test.go（新增测试）
+   规模    : 11 文件，见补丁文件
+   作用    : 修复冷却账本固定 24h 且命中即跳过不重验的问题：冷却条目可重验（2xx 清除），
+             配额冷却默认 15m 可配置（Retry-After 可延长、封顶 24h），首次 FreeUsageLimitError
+             仅标记可疑、二次才短冷却；WARP 初始化失败时 /healthz 返回 degraded + warp_init_failed。
+
+   适用    : 九个补丁按名称顺序 01..09 应用后再测试/编译；CI 会把补丁应用到
              engine-src 后从其同一棵树导出源码包（GPL-3.0 要求）。
-             当前 08 补丁文件尚未落盘时，脚本/CI 会在「缺少必需补丁」处失败，
+             补丁文件缺失时，脚本/CI 会在「缺少必需补丁」处失败，
              不会产出少补丁的二进制。
 
 3c) 现网部署版本核验（2026-12-23，主代理实测）
@@ -130,15 +140,15 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
    该二进制 SHA256：
      99A59CB257E4E4AA4F3EBFE81EE4E75FDF34A803873EC394FFB0CFA45D7A1965
 
-   它不是本仓库 1a208ac + 01..08 的候选构建，也无法证明对应 1a208ac；
+   它不是本仓库 1a208ac + 01..09 的候选构建，也无法证明对应 1a208ac；
    候选与现网不等价。上线前必须另行完成配置/协议兼容验收（字段集、
    /healthz、代理与注册行为等）并准备回滚，不能直接覆盖现网。
 
 4) 构建/测试命令（CI 与本仓库脚本 scripts/fetch-free-tier-engine.ps1 一致）
    tar -xzf third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz -C engine-src
-   # 补丁按显式顺序 01-registration-proxies.patch ... 08-pool-lifecycle.patch；
+   # 补丁按显式顺序 01-registration-proxies.patch ... 09-warp-cooldown-revalidation.patch；
    # 每个补丁 apply --check -> apply -> apply --reverse --check，缺失/未登记即失败。
-   for p in .../01-registration-proxies.patch .../08-pool-lifecycle.patch; do
+   for p in .../01-registration-proxies.patch .../09-warp-cooldown-revalidation.patch; do
        git apply -p1 --directory=engine-src --check "$p"
        git apply -p1 --directory=engine-src "$p"
        git apply -p1 --directory=engine-src --reverse --check "$p"
@@ -191,7 +201,7 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
 6) 获取完整对应源码
    - 权威来源是本仓库内固定快照
      third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz（sha256 见第 2 节），
-     加本目录 patches/ 的 01..08 补丁；历史上游 wbi35772/opencode2api-win 已再次
+     加本目录 patches/ 的 01..09 补丁；历史上游 wbi35772/opencode2api-win 已再次
      404，血脉上游为 jasonxu114514/opencode2api（GPL-3.0），不再引用易漂移的分支链接。
    - CI（GitHub Actions: .github/workflows/build-release.yml）在每次发行
      构建时校验快照、按序严格应用补丁并运行引擎测试，再从同一棵 engine-src

@@ -140,6 +140,7 @@ jobs:
           #   6) fallback-last：direct/direct4/direct6 只作为最后手段
           #   7) request-limit：匿名槽位持有到整次模型调用结束（含流）
           #   8) pool-lifecycle：节点池生命周期修复（见对应补丁）
+          #   9) warp-cooldown-revalidation：冷却 /64 重验、短冷却、首次 FreeUsageLimit 不烧出口、healthz 初始化失败态
           # 必须在仓库根用 --directory 打补丁：在 git 工作树内 cd 进 engine-src 再
           # git apply，git 会把补丁路径解释为「仓库根相对」，目标落在当前目录之外时
           # 静默跳过并返回 0（Skipped patch ...），最终编出未打补丁的二进制。
@@ -153,6 +154,7 @@ jobs:
             "06-fallback-last.patch"
             "07-request-limit.patch"
             "08-pool-lifecycle.patch"
+            "09-warp-cooldown-revalidation.patch"
           )
           shopt -s nullglob
           found_patches=("$patch_dir"/*.patch)
@@ -205,6 +207,18 @@ jobs:
             echo "::error::request-limit patch missing acquireAnonymousRequest"
             exit 1
           }
+          grep -q "QuotaCooldownSeconds" engine-src/internal/config/config.go || {
+            echo "::error::warp-cooldown patch missing QuotaCooldownSeconds"
+            exit 1
+          }
+          grep -q "checkQuotaStrict" engine-src/internal/warp/pool.go || {
+            echo "::error::warp-cooldown patch missing checkQuotaStrict"
+            exit 1
+          }
+          grep -q "warp_init_failed" engine-src/internal/gateway/health.go || {
+            echo "::error::warp-cooldown patch missing warp_init_failed health issue"
+            exit 1
+          }
           host_goos="$(go env GOOS)"
           host_goarch="$(go env GOARCH)"
           echo "=== engine go test (${host_goos}/${host_goarch}) ==="
@@ -236,7 +250,7 @@ jobs:
             echo "::error::engine binary lacks registrar stats; registrar-stats patch did not apply"
             exit 1
           fi
-          for marker in max_anonymous_concurrency DirectNetwork primaryCandidate acquireAnonymousRequest; do
+          for marker in max_anonymous_concurrency DirectNetwork primaryCandidate acquireAnonymousRequest quota_cooldown_seconds warp_init_failed; do
             hits="$(grep -a -c "$marker" "bin/${{ matrix.engine_bin }}" || true)"
             echo "$marker hits in binary: ${hits:-0}"
             if [ "${hits:-0}" -lt 1 ]; then
@@ -335,6 +349,7 @@ jobs:
             "06-fallback-last.patch"
             "07-request-limit.patch"
             "08-pool-lifecycle.patch"
+            "09-warp-cooldown-revalidation.patch"
           )
           shopt -s nullglob
           found_patches=("$patch_dir"/*.patch)
