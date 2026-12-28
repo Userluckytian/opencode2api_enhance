@@ -402,3 +402,16 @@ WARP 配置启用但池初始化失败（`g.warp == nil`，后台 `retryWARP` �
 - 候选二进制重建：`C:\Users\ASUS\AppData\Local\Temp\opencode2api-win-candidate.exe`，sha256 `CD90FAEC379D313B0F3272CB32DA55F2A29C2D9DB84164EEB1CEC97C5C5D1B8B`。
 - 隔离真机定时器验证（`recheck_seconds=2`、`quota_cooldown_seconds=5`、旧账本 52 条）：日志出现 `revalidated and restored at 2a09:bac5:6212:1250::1d3:12` 与 `still cooling after revalidation: WARP egress free-tier quota is spent`（`2a09:bac5:6211:1250::/64`），证明真实二进制按周期执行扫描。
 - 生产未动：PID 106616、状态 `ready, warp_active=4` 不变；临时目录/进程已清理。
+
+## 发布前独立审查与修复（2026-12-28）
+
+- 独立审查（`cat-jam` 只读）：确认 01..09 补丁链/构建/测试、并发无死锁无泄露、无冷却跳过等通过；提出并已修复：
+  - P0 契约清单：`freetier_contract_test.go` 补 `quota_cooldown_seconds` / `recheck_seconds` 与 localPatchTags（本地测试通过；`*_test.go` 按仓库 ignore 不入 git）。
+  - P1 Retry-After 被缩短：新增 `coolingState.Extended` + `Pool.extended` 持久化标记；`refreshQuotaCooldownLocked` 对 Retry-After 延长条目采用 max 语义，仅旧版无标记 24h 条目重验 429 时缩短为 5m。
+  - P1 过期条目浪费：`revalidateCooling` 先清理过期条目并只对未过期冷却项扫描/重验。
+  - P1 容量口径：sweep 准入改用 `p.desiredLocked()` 并修正 `p.next` 游标。
+  - P1 能力探测：`enginecaps.go` 新增 `quota_cooldown_seconds` marker 与 `engineSupportsWarpCooldownConfig()`。
+  - P2 文档/注释：修正 15m→5m 注释、管理器账本解析口径说明；前端 `warpUnavailable` 不再显示「无可用出口」相位。
+  - 新增引擎单测：legacy 冷却缩短、Retry-After 保持、过期条目跳过注册、sweep 与 createExit 并发不卡死。
+- 审查后复验：引擎全量测试通过（gateway 0.176s / protocol 0.076s / warp 12.471s）；管理器 `go build`/`go vet ./core/manager/...`/契约+状态测试通过；`npm run build` 通过；候选重建 sha256 `1E66EF2CE2D7258F76844AD6E28698E08FDB872A409C1FCF24AAC02EC6BDAE73`。
+- 发布准备：版本号 6 处同步 2.2.2（package.json/package-lock.json/src-tauri/tauri.conf.json/Cargo.toml/Cargo.lock）+ CHANGELOG `## v2.2.2（2026-12-28）`；CI 提取正文自测 1363 字符。

@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.2.2（2026-12-28）
+
+### OpenCode 免费层 WARP 冷却治本
+
+- **引擎补丁 `09-warp-cooldown-revalidation.patch`**：
+  - 冷却中的 `/64` 命中新注册候选时先做严格 precheck 重验：仅真实 2xx 才清除冷却（`revalidated and restored`），429 保持冷却，不确定错误不放行；人工封禁（`manual`）不自动重验。
+  - 配额冷却由固定 24h 改为默认 **5 分钟**（`warp.quota_cooldown_seconds`，上限 24h；`Retry-After` 可延长且重验不会缩短它）；旧账本里的 24h 条目在下次重验仍 429 时缩短为 5m。
+  - 新增后台重验线程：每 `warp.recheck_seconds`（默认 300s）唤醒一次；无冷却条目直接跳过；有则最多串行 `min(冷却数, 8)` 次注册并只对抽到的冷却 `/64` 做严格 precheck（2xx 恢复并尝试放回池子，429 刷新短冷却）；过期条目会被清理，不浪费探测。
+  - `FreeUsageLimitError` 首次 429 不再立刻把出口烧 24h：仅标记可疑并轮换 session/project 重试，同一出口再次 429 才短冷却；2xx 清除标记。
+  - 启动前预载模型目录并把 verifier 注入首次注册；WARP 启用但池初始化失败时 `/healthz` 返回 **503** `degraded` + `issues=["warp_init_failed"]` + `warp.status=unavailable` + `last_error`，不再假报 200 `ok` 且省略 `warp`。
+  - 补丁链/CI/脚本同步 01..09，新增引擎测试覆盖重验/定时扫描/无冷却跳过/Retry-After/healthz。
+
+- **管理器**：解析引擎 503 body → `running=true, healthy=false, state=degraded`；配置为 WARP 模式但引擎未上报 `warp` 字段时标 `warp_state/warp_status=unavailable` 并给出错误；`WarpCooldown` 只计未到期并新增 `expired`、`earliest_until`；新增 `engineSupportsWarpCooldownConfig` 能力探测。
+
+- **OpenCode 面板**：新增「降级」徽章；WARP 区块按 WARP 模式保留（不再因 `warp_size=0` 整块消失）；显示冷却账本数量、最早到期时间与已过期数；WARP 未初始化/不可用提示条；降级提示不再静默过滤。
+
+- **升级说明**：旧用户升级后无需手动清理 `config.json.warp-state.json`——新引擎启动与每 5 分钟定时扫描会自动重验旧冷却条目（2xx 恢复、仍 429 缩短为 5m）。更新后请重启一次应用，确保新的 `bin/opencode2api-win.exe` 已释放并启动；若仍显示旧行为，检查是否残留旧引擎进程。
+
 ## v2.2.1（2026-12-25）
 
 ### 更新链修稳（升级 v2.2.0 实测复盘）
