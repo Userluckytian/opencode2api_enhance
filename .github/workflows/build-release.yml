@@ -43,8 +43,9 @@ jobs:
             bundles: dmg,app
             updater_platform: darwin-aarch64
             win_dll: false
-          # Intel Mac：macos-latest 宿主是 arm64，需显式 --target 交叉构建。
-          - os: macos-latest
+          # Intel Mac：macos-latest 的 arm64 池共享标签导致 Intel 任务排队超时取消，
+          # 改用独立 Intel 镜像 macos-13（原生 x86_64，--target 交叉参数同样兼容）。
+          - os: macos-13
             go_bin: opencode2api
             goos: darwin
             goarch: amd64
