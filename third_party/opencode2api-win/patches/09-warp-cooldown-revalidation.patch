@@ -101,14 +101,16 @@ index d5d9ed1..111de8e 100644
  	// while WARP is off; free-model traffic alone does not need them.
 diff --git a/internal/gateway/health_warp_test.go b/internal/gateway/health_warp_test.go
 new file mode 100644
-index 0000000..e521def
+index 0000000..73a53e4
 --- /dev/null
 +++ b/internal/gateway/health_warp_test.go
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,103 @@
 +package gateway
 +
 +import (
++	"context"
 +	"encoding/json"
++	"errors"
 +	"fmt"
 +	"net/http"
 +	"net/http/httptest"
@@ -191,8 +193,49 @@ index 0000000..e521def
 +		t.Fatalf("warp.last_error = %q", body.Warp.LastError)
 +	}
 +}
++
++func TestVerifyWARPEgressWithoutCatalogIsInconclusive(t *testing.T) {
++	g := &Gateway{
++		cfg: config.Config{
++			Anonymous: true,
++			Upstream:  config.UpstreamConfig{Anonymous: "https://opencode.ai/inference"},
++		},
++		catalog:  models.Catalog(config.TierZen, nil),
++		zenNodes: &upstreamNodes{},
++		goNodes:  &upstreamNodes{},
++	}
++	if err := g.verifyWARPEgress(context.Background(), nil); !errors.Is(err, errPrecheckUnavailable) {
++		t.Fatalf("verifyWARPEgress without catalog = %v, want errPrecheckUnavailable", err)
++	}
++}
+diff --git a/internal/gateway/probe.go b/internal/gateway/probe.go
+index 329bdc5..7e374a0 100644
+--- a/internal/gateway/probe.go
++++ b/internal/gateway/probe.go
+@@ -371,6 +371,12 @@ func isEffortRejection(status int, body string) bool {
+ 	return false
+ }
+ 
++// errPrecheckUnavailable reports that the model catalog is not ready yet, so
++// no quota probe could be sent. Pool.checkQuota treats it as inconclusive
++// (admits unproven without marking success) and checkQuotaStrict keeps a
++// cooling entry in place instead of clearing it on a missing probe.
++var errPrecheckUnavailable = errors.New("WARP precheck target unavailable")
++
+ // verifyWARPEgress screens a freshly registered exit against the free tier's
+ // quota before the pool admits it. A new public /64 is usually somebody else's
+ // already-spent block, so the precheck pays one minimal completion here instead
+@@ -381,7 +387,7 @@ func isEffortRejection(status int, body string) bool {
+ func (g *Gateway) verifyWARPEgress(ctx context.Context, dial warp.DialFunc) error {
+ 	model, protocol, baseURL := g.precheckTarget()
+ 	if model == "" {
+-		return nil
++		return errPrecheckUnavailable
+ 	}
+ 	body, err := probePayload(model, protocol, "", models.IsV1Upstream(baseURL), g.cfg.Upstream.PromptEnvironment)
+ 	if err != nil {
 diff --git a/internal/gateway/runtime.go b/internal/gateway/runtime.go
-index 0f675a4..e257179 100644
+index 0f675a4..c29b3d9 100644
 --- a/internal/gateway/runtime.go
 +++ b/internal/gateway/runtime.go
 @@ -178,8 +178,8 @@ func RuntimeManager(root context.Context, configPath string, cfg config.Config,
@@ -206,7 +249,7 @@ index 0f675a4..e257179 100644
  		if err == nil {
  			manager.retryWARP(cfg.Warp)
  		}
-@@ -236,26 +236,43 @@ func migrateAvailabilityPath(legacyPath, currentPath string) error {
+@@ -236,26 +236,55 @@ func migrateAvailabilityPath(legacyPath, currentPath string) error {
  // current runtime's availability registry while the Zen upstream is
  // unchanged; otherwise it uses the registry persisted for the new upstream.
  func (m *RuntimeController) build(cfg config.Config, warpDeadline time.Duration) (*gatewayRuntime, error) {
@@ -226,6 +269,18 @@ index 0f675a4..e257179 100644
  	if err != nil {
  		return nil, err
  	}
++	// Populate the catalog before the first WARP registration: the quota
++	// verifier needs a free model to probe, and revalidation must be able to
++	// confirm a cooling /64 during startup instead of treating an empty catalog
++	// as an inconclusive (or successful) check.
++	if current := m.current.Load(); current != nil {
++		gateway.catalog.CopyState(current.gateway.catalog)
++	} else if cachePath := modelcatalog.CatalogCachePath(m.configPath); cachePath != "" {
++		if err := gateway.catalog.LoadCache(cachePath); err != nil && !os.IsNotExist(err) && m.logger != nil {
++			m.logger.Warn("model catalog cache ignored", "component", "models", "event", "catalog_cache_load_failed", "path", cachePath, "error", err)
++		}
++	}
++	gateway.restoreOAuthCatalog()
 +	var warpPool *warp.Pool
 +	var warpKey string
 +	var warpCreated bool
@@ -262,7 +317,7 @@ index 0f675a4..e257179 100644
  	gateway.rotation = m.rotation
  	gateway.onGoOAuthUnauthorized = func(ctx context.Context, credential oauth.Credential) {
  		m.invalidateOAuth(ctx, credential)
-@@ -313,7 +330,7 @@ func (m *RuntimeController) build(cfg config.Config, warpDeadline time.Duration)
+@@ -313,7 +342,7 @@ func (m *RuntimeController) build(cfg config.Config, warpDeadline time.Duration)
  // returns no pool. A non-zero warpDeadline caps the registration wait, which
  // lets an interactive config update fail fast instead of holding its HTTP
  // request for a full Cloudflare registration window.
@@ -271,7 +326,7 @@ index 0f675a4..e257179 100644
  	if !cfg.Warp.Enabled {
  		return nil, "", false, nil
  	}
-@@ -348,7 +365,7 @@ func (m *RuntimeController) selectWARP(cfg config.Config, warpDeadline time.Dura
+@@ -348,7 +377,7 @@ func (m *RuntimeController) selectWARP(cfg config.Config, warpDeadline time.Dura
  	}
  	ctx, cancel := context.WithTimeout(m.root, timeout)
  	defer cancel()
