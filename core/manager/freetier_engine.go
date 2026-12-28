@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -703,8 +704,10 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 	}
 
 	// /healthz 探活先查引擎内部端口；公开端口是脱敏反代，反代状态在下面单独确认。
+	// 200 与 503 都解析 body：503 degraded 仍带完整状态（模型数、warp 不可用原因），
+	// 旧实现非 200 直接 return，面板因此显示「模型 0/0 / 引擎未运行」。
 	status, body, err := httpGetJSON(enginePort, "/healthz", 3*time.Second, "")
-	if err != nil || status != 200 {
+	if err != nil || (status != 200 && status != 503) {
 		st.Running = probePort(enginePort, time.Second)
 		if st.State == "ready" && !st.Running {
 			st.State = "failed"
@@ -712,10 +715,15 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 		return st
 	}
 	st.Running = true
-	st.Healthy = true
+	st.Healthy = status == 200
 	st.State = "ready"
+	if status == 503 {
+		st.State = "degraded"
+	}
+	proxyOK := true
 	if !m.engineProxyRunning() || !probePort(port, 500*time.Millisecond) {
 		// Running 表示客户端实际可用的公开服务在运行；反代挂了就不能报 Running=true。
+		proxyOK = false
 		st.Running = false
 		st.Healthy = false
 		st.State = "failed"
@@ -725,8 +733,10 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 	}
 
 	var hz struct {
-		Status  string `json:"status"`
-		Version string `json:"version"`
+		Status  string   `json:"status"`
+		Ready   bool     `json:"ready"`
+		Version string   `json:"version"`
+		Issues  []string `json:"issues"`
 		Models  struct {
 			Total   int `json:"total"`
 			Exposed int `json:"exposed"`
@@ -744,29 +754,61 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 			PendingRepl  int             `json:"pending_replacements"`
 			RefillPaused bool            `json:"refill_paused"`
 			Registrars   []WarpRegistrar `json:"registrars"`
+			LastError    string          `json:"last_error"`
 		} `json:"warp"`
 	}
-	if json.Unmarshal(body, &hz) == nil {
-		st.Version = hz.Version
-		st.ModelTotal = hz.Models.Total
-		st.ModelShown = hz.Models.Exposed
-		if hz.Warp != nil {
-			st.WarpStatus = hz.Warp.Status
-			st.WarpStack = hz.Warp.Stack
-			st.WarpSize = hz.Warp.Size
-			st.WarpPreload = hz.Warp.Preload
-			st.WarpStandby = hz.Warp.Standby
-			st.WarpActive = hz.Warp.Active
-			st.WarpCooling = hz.Warp.Cooling
-			st.WarpRegistrars = hz.Warp.Registrars
-			st.WarpState = hz.Warp.State
-			st.WarpRefilling = hz.Warp.Refilling
-			st.WarpPendingRepl = hz.Warp.PendingRepl
-			st.WarpRefillPaused = hz.Warp.RefillPaused
-			e.mu.Lock()
-			e.warpCooling = hz.Warp.Cooling
-			e.mu.Unlock()
+	if json.Unmarshal(body, &hz) != nil {
+		if status == 503 && proxyOK {
+			st.Healthy = false
+			st.State = "degraded"
+			if st.Error == "" {
+				st.Error = "引擎健康检查返回 503（响应无法解析）"
+			}
 		}
+		return st
+	}
+	st.Version = hz.Version
+	st.ModelTotal = hz.Models.Total
+	st.ModelShown = hz.Models.Exposed
+	if status == 503 && proxyOK {
+		st.Healthy = false
+		st.State = "degraded"
+		if st.Error == "" {
+			if hz.Warp != nil && hz.Warp.LastError != "" {
+				st.Error = hz.Warp.LastError
+			} else if len(hz.Issues) > 0 {
+				st.Error = strings.Join(hz.Issues, ", ")
+			}
+		}
+	}
+	if hz.Warp != nil {
+		st.WarpStatus = hz.Warp.Status
+		st.WarpStack = hz.Warp.Stack
+		st.WarpSize = hz.Warp.Size
+		st.WarpPreload = hz.Warp.Preload
+		st.WarpStandby = hz.Warp.Standby
+		st.WarpActive = hz.Warp.Active
+		st.WarpCooling = hz.Warp.Cooling
+		st.WarpRegistrars = hz.Warp.Registrars
+		st.WarpState = hz.Warp.State
+		st.WarpRefilling = hz.Warp.Refilling
+		st.WarpPendingRepl = hz.Warp.PendingRepl
+		st.WarpRefillPaused = hz.Warp.RefillPaused
+		if hz.Warp.LastError != "" && st.Error == "" {
+			st.Error = hz.Warp.LastError
+		}
+		e.mu.Lock()
+		e.warpCooling = hz.Warp.Cooling
+		e.mu.Unlock()
+	} else if warpModeOn(cfg) {
+		// 旧引擎在 WARP 初始化失败时省略 warp 字段；配置要求 WARP 却拿不到
+		// 状态时不能静默显示成健康：标 unavailable 并给出原因。
+		st.WarpState = "unavailable"
+		st.WarpStatus = "unavailable"
+		if st.Error == "" {
+			st.Error = "引擎未上报 WARP 状态（可能未初始化）"
+		}
+		st.WarpCooling = m.WarpCooldown().Cooling
 	}
 	return st
 }

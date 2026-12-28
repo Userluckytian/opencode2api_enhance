@@ -2,7 +2,8 @@ package manager
 
 // 免费层引擎（40080）的 WARP 出口冷却账本。
 //
-// 背景：引擎把被上游拒绝的公网出口写进一份 24h 黑名单，落盘在
+// 背景：引擎把被上游拒绝的公网出口写进冷却账本（补丁 09 起配额冷却默认
+// 15m 且可重验；旧版固定 24h），落盘在
 // <runtime>/free-tier/config.json.warp-state.json（引擎侧路径规则见
 // upstream runtime.go:322-327 = configPath + ".warp-state.json"）。
 // 引擎启动时读这份文件，把仍在冷却期内的 /64 一并继承为「已烧掉」。
@@ -21,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // warpCoolingState 引擎冷却账本的文件形态。
@@ -39,8 +41,12 @@ type warpCoolingState struct {
 type WarpCooldownState struct {
 	// Path 冷却账本文件路径（引擎运行目录内）。
 	Path string `json:"path"`
-	// Cooling 仍在冷却期内的出口前缀数。
+	// Cooling 仍在冷却期内的出口前缀数（只计 until > now）。
 	Cooling int `json:"cooling"`
+	// Expired 已过期但尚未被引擎清理的条目数。
+	Expired int `json:"expired"`
+	// EarliestUntil 未到期条目中最早到期时间（RFC3339，无则为空）。
+	EarliestUntil string `json:"earliest_until,omitempty"`
 	// Exists 账本文件是否存在（false = 没有待解冻的出口）。
 	Exists bool `json:"exists"`
 	// Corrupt 账本存在但解析失败。
@@ -84,7 +90,27 @@ func (m *Manager) WarpCooldown() WarpCooldownState {
 		st.Corrupt = true
 		return st
 	}
-	st.Cooling = len(state.Cooling)
+	now := time.Now()
+	var earliest time.Time
+	for _, rawUntil := range state.Cooling {
+		until, err := time.Parse(time.RFC3339Nano, rawUntil)
+		if err != nil {
+			// 解析失败的条目忽略（引擎 loadPenalties 按时间解析失败即视为
+			// 非冷却，这里保持同一口径，不把它算进 cooling 或 expired）。
+			continue
+		}
+		if until.After(now) {
+			st.Cooling++
+			if earliest.IsZero() || until.Before(earliest) {
+				earliest = until
+			}
+		} else {
+			st.Expired++
+		}
+	}
+	if !earliest.IsZero() {
+		st.EarliestUntil = earliest.Format(time.RFC3339)
+	}
 	return st
 }
 
