@@ -455,7 +455,7 @@ index d86cd4a..a29d107 100644
  		return true, "HTTP 429"
  	}
 diff --git a/internal/warp/penalty_test.go b/internal/warp/penalty_test.go
-index d498e25..2228c8f 100644
+index d498e25..fbf4622 100644
 --- a/internal/warp/penalty_test.go
 +++ b/internal/warp/penalty_test.go
 @@ -41,7 +41,7 @@ func TestQuotaPenaltyIsNotRestored(t *testing.T) {
@@ -493,6 +493,15 @@ index d498e25..2228c8f 100644
  }
  
  func TestRateLimitCooldownStaysShort(t *testing.T) {
+@@ -116,7 +119,7 @@ func TestPenaltyStateRoundTrip(t *testing.T) {
+ 	pool.mu.Unlock()
+ 	pool.saveCooling()
+ 
+-	cooling, _ := loadPenalties(path)
++	cooling, _, _ := loadPenalties(path)
+ 	if got := cooling[key]; !got.Equal(until) {
+ 		t.Fatalf("cooling round trip = %v want %v", got, until)
+ 	}
 @@ -165,7 +168,7 @@ func TestPenalizeEgressRetiresHeldExit(t *testing.T) {
  		t.Fatalf("held exit still active: active=%d", len(pool.active))
  	}
@@ -503,7 +512,7 @@ index d498e25..2228c8f 100644
  	}
  }
 diff --git a/internal/warp/pool.go b/internal/warp/pool.go
-index 1ae7c8b..ee9a7dd 100644
+index 1ae7c8b..c54f2c2 100644
 --- a/internal/warp/pool.go
 +++ b/internal/warp/pool.go
 @@ -8,6 +8,7 @@ import (
@@ -550,9 +559,15 @@ index 1ae7c8b..ee9a7dd 100644
  	// relay is the shared SOCKS5 UDP circuit breaker; nil when the outer UDP
  	// goes direct.
  	relay *relayGuard
-@@ -195,7 +210,11 @@ type Pool struct {
+@@ -194,8 +209,17 @@ type Pool struct {
+ 	reserved      map[string]bool
  	cooling       map[string]time.Time
  	manual        map[string]bool
++	// extended marks cooling entries whose deadline was extended by an
++	// upstream Retry-After. Revalidation never shortens those; legacy entries
++	// (no marker) are shortened to the configured short cooldown once a fresh
++	// 429 confirms they are still spent.
++	extended      map[string]bool
  	falsePositive map[string]bool
 -	changed       chan struct{}
 +	// lastRecheck records the last time a cooling /64 was probed. It is
@@ -563,11 +578,11 @@ index 1ae7c8b..ee9a7dd 100644
  	closed        bool
  	refilling     bool
  	scaling       bool
-@@ -301,6 +320,15 @@ type Options struct {
+@@ -301,6 +325,15 @@ type Options struct {
  	// restart does not register the same spent /64 again. Empty disables
  	// persistence.
  	StatePath string
-+	// QuotaCooldown overrides the default quota cooldown (15m). Zero uses the
++	// QuotaCooldown overrides the default quota cooldown (5m). Zero uses the
 +	// built-in default.
 +	QuotaCooldown time.Duration
 +	// RecheckInterval overrides the default revalidation interval (5m). Zero
@@ -579,7 +594,7 @@ index 1ae7c8b..ee9a7dd 100644
  }
  
  // NewWithOptions creates a WARP pool whose exits use the selected IP stack and,
-@@ -343,7 +371,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
+@@ -343,7 +376,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
  		relay = &parsed
  		guard = newRelayGuard(formatter)
  	}
@@ -588,7 +603,7 @@ index 1ae7c8b..ee9a7dd 100644
  		if guard != nil {
  			if err := guard.acquire(); err != nil {
  				return nil, err
-@@ -383,7 +411,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
+@@ -383,7 +416,7 @@ func NewWithOptions(ctx context.Context, log *slog.Logger, opts Options) (*Pool,
  			guard.success()
  		}
  		return candidate, nil
@@ -597,7 +612,7 @@ index 1ae7c8b..ee9a7dd 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -417,9 +445,25 @@ func randomSource(prefix netip.Prefix) (netip.Addr, error) {
+@@ -417,9 +450,25 @@ func randomSource(prefix netip.Prefix) (netip.Addr, error) {
  }
  
  func newPool(ctx context.Context, log logger, size int, statePath string, create func(context.Context) (*exit, error)) (*Pool, error) {
@@ -623,9 +638,12 @@ index 1ae7c8b..ee9a7dd 100644
  	// Keep the whole pool warm, capped at maxPreload, so a burst finds ready
  	// exits instead of paying for registrations while requests queue. The first
  	// exit is synchronous and gates readiness; the rest register in the
-@@ -433,18 +477,22 @@ func newPool(ctx context.Context, log logger, size int, statePath string, create
+@@ -431,20 +480,25 @@ func newPool(ctx context.Context, log logger, size int, statePath string, create
+ 	// cancel every later refill and replacement with "context canceled",
+ 	// leaving the pool stuck on its first egress forever.
  	poolCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
- 	cooling, manual := loadPenalties(statePath)
+-	cooling, manual := loadPenalties(statePath)
++	cooling, manual, extended := loadPenalties(statePath)
  	p := &Pool{
 -		ctx:       poolCtx,
 -		cancel:    cancel,
@@ -653,12 +671,13 @@ index 1ae7c8b..ee9a7dd 100644
 +		affinity:        make(map[string]*exit),
 +		cooling:         cooling,
 +		manual:          manual,
++		extended:        extended,
 +		lastRecheck:     make(map[string]time.Time),
 +		changed:         make(chan struct{}),
  	}
  	if log != nil && len(p.cooling) > 0 {
  		log.Infof("OpenCode WARP inherited %d spent egress block(s) from %s", len(p.cooling), statePath)
-@@ -492,9 +540,134 @@ func newPool(ctx context.Context, log logger, size int, statePath string, create
+@@ -492,9 +546,151 @@ func newPool(ctx context.Context, log logger, size int, statePath string, create
  		log.Infof("OpenCode WARP/%s pool ready (max %d exits, preloading %d)", first.stack, size, preload)
  	}
  	p.startRefill()
@@ -703,13 +722,26 @@ index 1ae7c8b..ee9a7dd 100644
 +		p.mu.Unlock()
 +		return
 +	}
++	now := time.Now()
++	pruned := false
 +	targets := make(map[string]bool, len(p.cooling))
-+	for key := range p.cooling {
++	for key, until := range p.cooling {
++		if !until.After(now) {
++			delete(p.cooling, key)
++			delete(p.manual, key)
++			delete(p.extended, key)
++			delete(p.lastRecheck, key)
++			pruned = true
++			continue
++		}
 +		if key != "" && !p.manual[key] {
 +			targets[key] = true
 +		}
 +	}
 +	p.mu.Unlock()
++	if pruned {
++		p.saveCooling()
++	}
 +	if len(targets) == 0 {
 +		return
 +	}
@@ -751,7 +783,7 @@ index 1ae7c8b..ee9a7dd 100644
 +		if err := p.checkQuotaStrict(p.ctx, candidate); err != nil {
 +			p.mu.Lock()
 +			if errors.Is(err, ErrEgressSpent) {
-+				p.cooling[key] = time.Now().Add(p.quotaCooldownDuration(0))
++				p.refreshQuotaCooldownLocked(key, time.Now())
 +			}
 +			if p.lastRecheck == nil {
 +				p.lastRecheck = make(map[string]time.Time)
@@ -770,11 +802,15 @@ index 1ae7c8b..ee9a7dd 100644
 +		p.mu.Lock()
 +		delete(p.cooling, key)
 +		delete(p.manual, key)
++		delete(p.extended, key)
 +		delete(p.lastRecheck, key)
 +		admitted := false
-+		if !p.closed && len(p.active) < p.size && !p.reserved[key] {
++		if !p.closed && len(p.active) < p.desiredLocked() && !p.reserved[key] {
 +			p.reserved[key] = true
 +			p.active = append(p.active, candidate)
++			if p.next >= len(p.active) {
++				p.next = 0
++			}
 +			p.notifyLocked()
 +			admitted = true
 +		}
@@ -793,7 +829,7 @@ index 1ae7c8b..ee9a7dd 100644
  // pickRegistrar advances the registration rotation and prefers a registrar
  // whose Cloudflare pause window has already ended. When every registrar is
  // paused it returns the one with the earliest release so the caller can wait
-@@ -721,6 +894,31 @@ func (p *Pool) checkQuota(ctx context.Context, e *exit) error {
+@@ -721,6 +917,31 @@ func (p *Pool) checkQuota(ctx context.Context, e *exit) error {
  	}
  }
  
@@ -825,7 +861,15 @@ index 1ae7c8b..ee9a7dd 100644
  // quarantine writes a spent public block off for the fixed quota cooldown and
  // closes the rejected candidate. The exit never joins the ring, so no live
  // request pays an attempt on it.
-@@ -742,13 +940,23 @@ func (p *Pool) quarantine(e *exit, until time.Time) {
+@@ -732,6 +953,7 @@ func (p *Pool) quarantine(e *exit, until time.Time) {
+ 			p.cooling[key] = until
+ 		}
+ 		delete(p.reserved, key)
++		delete(p.extended, key)
+ 	}
+ 	p.mu.Unlock()
+ 	p.saveCooling()
+@@ -742,13 +964,23 @@ func (p *Pool) quarantine(e *exit, until time.Time) {
  }
  
  // Report feeds one upstream response back into the pool. retryAfter, when the
@@ -852,7 +896,7 @@ index 1ae7c8b..ee9a7dd 100644
  	rotate, reason := lease.exit.observe(status, body)
  	if !rotate {
  		if status >= 200 && status < 300 {
-@@ -759,6 +967,18 @@ func (p *Pool) Report(lease *Lease, status int, body []byte, retryAfter time.Dur
+@@ -759,6 +991,18 @@ func (p *Pool) Report(lease *Lease, status int, body []byte, retryAfter time.Dur
  	p.penalize(lease.exit, reason, retryAfter, classifyPenalty(status, body))
  }
  
@@ -871,7 +915,7 @@ index 1ae7c8b..ee9a7dd 100644
  // PenalizeEgress parks the active exit whose public egress key is key. A 429
  // can be held back while the caller validates whether it follows the session
  // or the exit; when the rotated session is rejected too, this retires the held
-@@ -811,10 +1031,14 @@ func classifyPenalty(status int, body []byte) penaltyKind {
+@@ -811,10 +1055,14 @@ func classifyPenalty(status int, body []byte) penaltyKind {
  	return penaltyQuota
  }
  
@@ -881,7 +925,7 @@ index 1ae7c8b..ee9a7dd 100644
 -	cooldown := egressCooldown
 +// quotaCooldownFor applies the configured base cooldown for quota 429 and lets
 +// Retry-After extend it, capped at maxEgressCooldown (24h). A non-positive base
-+// falls back to the built-in 15m default.
++// falls back to the built-in 5m default.
 +func quotaCooldownFor(base, retryAfter time.Duration) time.Duration {
 +	if base <= 0 {
 +		base = defaultQuotaCooldown
@@ -890,7 +934,7 @@ index 1ae7c8b..ee9a7dd 100644
  	if retryAfter > cooldown {
  		cooldown = retryAfter
  	}
-@@ -824,6 +1048,10 @@ func quotaCooldownFor(_ int, retryAfter time.Duration) time.Duration {
+@@ -824,6 +1072,28 @@ func quotaCooldownFor(_ int, retryAfter time.Duration) time.Duration {
  	return cooldown
  }
  
@@ -898,10 +942,28 @@ index 1ae7c8b..ee9a7dd 100644
 +	return quotaCooldownFor(p.quotaCooldown, retryAfter)
 +}
 +
++// refreshQuotaCooldownLocked records a fresh quota failure for key. A legacy
++// 24h entry (no Retry-After extension marker) is shortened to the configured
++// short cooldown now that a live probe reconfirmed it is still spent; an entry
++// the upstream extended with Retry-After is never shortened.
++func (p *Pool) refreshQuotaCooldownLocked(key string, now time.Time) {
++	if key == "" {
++		return
++	}
++	until := now.Add(p.quotaCooldownDuration(0))
++	if p.extended[key] {
++		if parked, ok := p.cooling[key]; !ok || until.After(parked) {
++			p.cooling[key] = until
++		}
++		return
++	}
++	p.cooling[key] = until
++}
++
  // rateLimitCooldownFor keeps an ordinary rate limit short. A Retry-After may
  // stretch it, but not into the quota range.
  func rateLimitCooldownFor(retryAfter time.Duration) time.Duration {
-@@ -940,7 +1168,7 @@ func (p *Pool) penalize(bad *exit, reason string, retryAfter time.Duration, kind
+@@ -940,7 +1210,7 @@ func (p *Pool) penalize(bad *exit, reason string, retryAfter time.Duration, kind
  	cooldown := transportCooldown
  	switch kind {
  	case penaltyQuota:
@@ -910,10 +972,89 @@ index 1ae7c8b..ee9a7dd 100644
  	case penaltyRateLimit:
  		cooldown = rateLimitCooldownFor(retryAfter)
  	}
-@@ -1359,18 +1587,73 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
+@@ -950,6 +1220,12 @@ func (p *Pool) penalize(bad *exit, reason string, retryAfter time.Duration, kind
+ 		if parked, ok := p.cooling[key]; !ok || until.After(parked) {
+ 			p.cooling[key] = until
+ 		}
++		if kind == penaltyQuota && retryAfter > p.quotaCooldownDuration(0) {
++			if p.extended == nil {
++				p.extended = make(map[string]bool)
++			}
++			p.extended[key] = true
++		}
+ 		delete(p.reserved, key)
+ 	}
+ 	p.active = append(p.active[:index], p.active[index+1:]...)
+@@ -974,6 +1250,7 @@ func (p *Pool) penalize(bad *exit, reason string, retryAfter time.Duration, kind
+ type coolingState struct {
+ 	Cooling       map[string]time.Time `json:"cooling"`
+ 	Manual        map[string]bool      `json:"manual,omitempty"`
++	Extended      map[string]bool      `json:"extended,omitempty"`
+ 	FalsePositive map[string]bool      `json:"false_positive"`
+ }
+ 
+@@ -982,19 +1259,20 @@ type coolingState struct {
+ // missing or unreadable file yields empty state: the pool must still start when
+ // the file is gone or corrupt. The second result marks the blocks an operator
+ // banned by hand.
+-func loadPenalties(path string) (map[string]time.Time, map[string]bool) {
++func loadPenalties(path string) (map[string]time.Time, map[string]bool, map[string]bool) {
+ 	cooling := make(map[string]time.Time)
+ 	manual := make(map[string]bool)
++	extended := make(map[string]bool)
+ 	if path == "" {
+-		return cooling, manual
++		return cooling, manual, extended
+ 	}
+ 	raw, err := os.ReadFile(path)
+ 	if err != nil {
+-		return cooling, manual
++		return cooling, manual, extended
+ 	}
+ 	var state coolingState
+ 	if err := json.Unmarshal(raw, &state); err != nil {
+-		return cooling, manual
++		return cooling, manual, extended
+ 	}
+ 	now := time.Now()
+ 	for key, until := range state.Cooling {
+@@ -1003,9 +1281,12 @@ func loadPenalties(path string) (map[string]time.Time, map[string]bool) {
+ 			if state.Manual[key] {
+ 				manual[key] = true
+ 			}
++			if state.Extended[key] {
++				extended[key] = true
++			}
+ 		}
+ 	}
+-	return cooling, manual
++	return cooling, manual, extended
+ }
+ 
+ // saveCooling writes the fixed 24h blacklist beside the config so a restart does not register a block the upstream already rejected. Writes are
+@@ -1020,6 +1301,7 @@ func (p *Pool) saveCooling() {
+ 	state := coolingState{
+ 		Cooling:       make(map[string]time.Time, len(p.cooling)),
+ 		Manual:        make(map[string]bool, len(p.manual)),
++		Extended:      make(map[string]bool),
+ 		FalsePositive: make(map[string]bool),
+ 	}
+ 	for key, until := range p.cooling {
+@@ -1029,6 +1311,9 @@ func (p *Pool) saveCooling() {
+ 			if p.manual[key] {
+ 				state.Manual[key] = true
+ 			}
++			if p.extended[key] {
++				state.Extended[key] = true
++			}
+ 		}
+ 	}
+ 	p.mu.Unlock()
+@@ -1359,18 +1644,74 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
  			if !until.After(now) {
  				delete(p.cooling, subnet)
  				delete(p.manual, subnet)
++				delete(p.extended, subnet)
 +				delete(p.lastRecheck, subnet)
  			}
  		}
@@ -949,10 +1090,9 @@ index 1ae7c8b..ee9a7dd 100644
 +					delete(p.reserved, key)
 +					if errors.Is(err, ErrEgressSpent) {
 +						// Fresh confirmation that the block is still spent:
-+						// replace any legacy 24h entry with the configured
-+						// short cooldown. The next recheck is still governed
-+						// by recheckInterval.
-+						p.cooling[key] = time.Now().Add(p.quotaCooldownDuration(0))
++						// shorten a legacy 24h entry to the configured short
++						// cooldown, but never shorten a Retry-After extension.
++						p.refreshQuotaCooldownLocked(key, time.Now())
 +					}
 +					p.mu.Unlock()
 +					if errors.Is(err, ErrEgressSpent) {
@@ -970,6 +1110,7 @@ index 1ae7c8b..ee9a7dd 100644
 +				p.mu.Lock()
 +				delete(p.cooling, key)
 +				delete(p.manual, key)
++				delete(p.extended, key)
 +				delete(p.lastRecheck, key)
 +				p.mu.Unlock()
 +				p.saveCooling()
@@ -1001,10 +1142,10 @@ index 58cb84d..9420522 100644
  	if reserved {
 diff --git a/internal/warp/recheck_test.go b/internal/warp/recheck_test.go
 new file mode 100644
-index 0000000..569c839
+index 0000000..7af24c6
 --- /dev/null
 +++ b/internal/warp/recheck_test.go
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,507 @@
 +package warp
 +
 +import (
@@ -1027,6 +1168,7 @@ index 0000000..569c839
 +		reserved:    make(map[string]bool),
 +		cooling:     make(map[string]time.Time),
 +		manual:      make(map[string]bool),
++		extended:    make(map[string]bool),
 +		lastRecheck: make(map[string]time.Time),
 +		changed:     make(chan struct{}),
 +	}
@@ -1415,4 +1557,99 @@ index 0000000..569c839
 +	cancel()
 +	<-done
 +	t.Fatal("recheckLoop did not revalidate the cooling entry in time")
++}
++
++func TestRevalidateCoolingShortensLegacyCooldown(t *testing.T) {
++	ip := netip.MustParseAddr("2a09:bac1:7680:28::1")
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	pool.cooling[key] = time.Now().Add(24 * time.Hour) // legacy 24h entry, no Retry-After marker
++	pool.verify = func(context.Context, DialFunc) error { return ErrEgressSpent }
++	pool.newExit = func(context.Context) (*exit, error) {
++		return freshExit("legacy-candidate", ip), nil
++	}
++	before := time.Now()
++	pool.revalidateCooling()
++	pool.mu.Lock()
++	until, parked := pool.cooling[key]
++	pool.mu.Unlock()
++	if !parked {
++		t.Fatal("legacy cooling entry was dropped")
++	}
++	if until.Before(before.Add(defaultQuotaCooldown-time.Minute)) || until.After(before.Add(defaultQuotaCooldown+time.Minute)) {
++		t.Fatalf("legacy 24h entry was not shortened to the short cooldown: %v", until)
++	}
++}
++
++func TestRevalidateCoolingPreservesRetryAfterExtension(t *testing.T) {
++	ip := netip.MustParseAddr("2a09:bac1:7680:28::1")
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	extendedUntil := time.Now().Add(6 * time.Hour)
++	pool.cooling[key] = extendedUntil
++	pool.extended[key] = true
++	pool.verify = func(context.Context, DialFunc) error { return ErrEgressSpent }
++	pool.newExit = func(context.Context) (*exit, error) {
++		return freshExit("extended-candidate", ip), nil
++	}
++	pool.revalidateCooling()
++	pool.mu.Lock()
++	until, parked := pool.cooling[key]
++	pool.mu.Unlock()
++	if !parked {
++		t.Fatal("extended cooling entry was dropped")
++	}
++	if until.Before(extendedUntil.Add(-time.Minute)) {
++		t.Fatalf("Retry-After extension was shortened: got %v want >= %v", until, extendedUntil)
++	}
++}
++
++func TestRevalidateCoolingPrunesExpiredWithoutRegister(t *testing.T) {
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	pool.cooling[key] = time.Now().Add(-time.Hour)
++	pool.extended[key] = true
++	var calls atomic.Int32
++	pool.newExit = func(context.Context) (*exit, error) {
++		calls.Add(1)
++		return freshExit("unexpected", netip.MustParseAddr("2a09:bac1:7680:28::1")), nil
++	}
++	pool.revalidateCooling()
++	if calls.Load() != 0 {
++		t.Fatalf("expired cooling entry triggered %d registrations, want 0", calls.Load())
++	}
++	pool.mu.Lock()
++	_, parked := pool.cooling[key]
++	_, ext := pool.extended[key]
++	pool.mu.Unlock()
++	if parked || ext {
++		t.Fatal("expired cooling entry was not pruned")
++	}
++}
++
++func TestRevalidateCoolingConcurrentWithCreateExit(t *testing.T) {
++	ip := netip.MustParseAddr("2a09:bac1:7680:28::1")
++	key := "2a09:bac1:7680:28::/64"
++	pool := testRecheckPool()
++	pool.size = 2
++	pool.cooling[key] = time.Now().Add(defaultQuotaCooldown)
++	pool.verify = func(context.Context, DialFunc) error { return nil }
++	seq := atomic.Int32{}
++	pool.newExit = func(context.Context) (*exit, error) {
++		n := seq.Add(1)
++		return freshExit(fmt.Sprintf("concurrent-%d", n), ip), nil
++	}
++	done := make(chan struct{}, 2)
++	go func() { pool.revalidateCooling(); done <- struct{}{} }()
++	go func() {
++		_, _ = pool.createExit(context.Background())
++		done <- struct{}{}
++	}()
++	for i := 0; i < 2; i++ {
++		select {
++		case <-done:
++		case <-time.After(3 * time.Second):
++			t.Fatal("revalidateCooling and createExit deadlocked")
++		}
++	}
 +}

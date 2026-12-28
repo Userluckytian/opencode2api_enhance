@@ -32,6 +32,7 @@ const (
 	engineMarkerAnonymousConcurrency = "max_anonymous_concurrency"
 	engineMarkerDirectRoutes         = "DirectNetwork"
 	engineMarkerFallbackLast         = "primaryCandidate"
+	engineMarkerWarpCooldownConfig   = "quota_cooldown_seconds"
 )
 
 var (
@@ -96,4 +97,12 @@ func (m *Manager) engineSupportsDirectRoutes() bool {
 // 旧引擎没有这个约束，追加的 direct 可能按 affinity 哈希被首先选中。
 func (m *Manager) engineSupportsFallbackLast() bool {
 	return m.engineHasMarker(engineMarkerFallbackLast)
+}
+
+// engineSupportsWarpCooldownConfig 判断当前引擎二进制是否支持
+// warp.quota_cooldown_seconds / warp.recheck_seconds（补丁 09）。
+// 管理器当前尚未下发这两个字段；将来下发前必须先过此门，否则
+// DisallowUnknownFields 会让旧引擎直接启动失败。
+func (m *Manager) engineSupportsWarpCooldownConfig() bool {
+	return m.engineHasMarker(engineMarkerWarpCooldownConfig)
 }

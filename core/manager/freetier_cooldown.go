@@ -3,7 +3,7 @@ package manager
 // 免费层引擎（40080）的 WARP 出口冷却账本。
 //
 // 背景：引擎把被上游拒绝的公网出口写进冷却账本（补丁 09 起配额冷却默认
-// 15m 且可重验；旧版固定 24h），落盘在
+// 5m 且每 5m 定时扫描重验；旧版固定 24h），落盘在
 // <runtime>/free-tier/config.json.warp-state.json（引擎侧路径规则见
 // upstream runtime.go:322-327 = configPath + ".warp-state.json"）。
 // 引擎启动时读这份文件，把仍在冷却期内的 /64 一并继承为「已烧掉」。
@@ -30,9 +30,9 @@ import (
 // 字段名与引擎写出的结构一致（internal/warp/pool.go:643-646）：
 // cooling 是「出口 /64 前缀 → 解冻时刻」的映射。
 //
-// 用 map[string]string 而不是 map[string]time.Time：引擎那边用 time.Time
-// 解析失败时整份文件按空处理（loadPenalties 出错即返回空表），我们这边
-// 保持同一口径 —— 坏文件就是「没有冷却」，与引擎的实际行为一致。
+// 用 map[string]string 而不是 map[string]time.Time：引擎那边 json.Unmarshal
+// 解析成 map[string]time.Time 时，任意一条坏时间会让整份文件按空处理；
+// 管理器这边逐条忽略坏值、其余照常统计（只读展示，比引擎略乐观）。
 type warpCoolingState struct {
 	Cooling map[string]string `json:"cooling"`
 }

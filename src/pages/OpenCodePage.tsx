@@ -273,7 +273,9 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
   const warpUnavailable = status?.warp_state === 'unavailable' || status?.warp_status === 'unavailable'
   const phase = engineRestarting
     ? ''
-    : warpPoolPhase(status) || (warpExpected && !warpUnavailable && warpReady === 0 ? 'empty' : '')
+    : warpUnavailable
+      ? ''
+      : warpPoolPhase(status) || (warpExpected && warpReady === 0 ? 'empty' : '')
   const [phaseCls, phaseText] = phaseBadge(phase) ?? ['', '']
   const noUsableExit = !engineRestarting && phase === 'empty'
   // 三态阶梯（直连起步）：
