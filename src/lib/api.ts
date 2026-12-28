@@ -756,6 +756,10 @@ export type FreeTierEngineStatus = {
   warp_state?: string
   /** 后台补池正在进行（单飞） */
   warp_refilling?: boolean
+  /** 上游匿名额度全局 429 的 Retry-After 截止时间（RFC3339） */
+  warp_quota_paused_until?: string
+  /** 距离全局额度恢复剩余秒数 */
+  warp_quota_paused_seconds?: number
   /** 被惩罚、排队等待替换的出口数 */
   warp_pending_replacements?: number
   /** 补池处于退避/暂停窗口（重复出口、注册限流等），属正常保护而非故障 */
@@ -856,9 +860,12 @@ export type RouteVerdict =
 /** 阶段 O：OpenCode 引擎通道统计 */
 export type ChannelStats = {
   total: number
-  /** 引擎记录条数 = warp+key（通道占比的分母，不含自定义源） */
+  /** 引擎记录条数 = warp+fallback+key */
   engine_total: number
+  /** 实际从 WARP 出口发出的请求（legs 末跳 @warp:） */
   warp: { requests: number; ok: number; fail: number }
+  /** 匿名通道退到代理/直连兜底（legs 末跳 @direct 或代理，未走 WARP） */
+  fallback: { requests: number; ok: number; fail: number }
   key: { requests: number; ok: number; fail: number }
   other: { requests: number; ok: number; fail: number }
   inferred: number

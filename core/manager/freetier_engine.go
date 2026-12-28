@@ -69,6 +69,10 @@ type FreeTierEngineStatus struct {
 	WarpRefilling    bool   `json:"warp_refilling,omitempty"`
 	WarpPendingRepl  int    `json:"warp_pending_replacements,omitempty"`
 	WarpRefillPaused bool   `json:"warp_refill_paused,omitempty"`
+	// WarpQuotaPausedUntil 上游匿名额度全局 429 的 Retry-After 截止时间（RFC3339）。
+	// 非空且未到期表示引擎已按上游要求暂停注册/重验，到点自动恢复，无需重启。
+	WarpQuotaPausedUntil   string `json:"warp_quota_paused_until,omitempty"`
+	WarpQuotaPausedSeconds int64  `json:"warp_quota_paused_seconds,omitempty"`
 	// EgressMode 当前出口模式："warp"（已 Clash 接管）| "direct"（直连起步）。
 	// 面板据此渲染通道 chip；直连模式下 DirectEgressIP 是本机公网出口 IP。
 	EgressMode     string `json:"egress_mode,omitempty"`
@@ -755,6 +759,9 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 			RefillPaused bool            `json:"refill_paused"`
 			Registrars   []WarpRegistrar `json:"registrars"`
 			LastError    string          `json:"last_error"`
+			// 兼容引擎输出的 UTC（无时区偏移的小数秒或标准 RFC3339），统一用 string 接收再归一化。
+			QuotaPausedUntil string `json:"quota_paused_until"`
+			QuotaPausedSecs  int64  `json:"quota_paused_seconds"`
 		} `json:"warp"`
 	}
 	if json.Unmarshal(body, &hz) != nil {
@@ -794,6 +801,15 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 		st.WarpRefilling = hz.Warp.Refilling
 		st.WarpPendingRepl = hz.Warp.PendingRepl
 		st.WarpRefillPaused = hz.Warp.RefillPaused
+		if hz.Warp.QuotaPausedUntil != "" {
+			if t, err := time.Parse(time.RFC3339Nano, hz.Warp.QuotaPausedUntil); err == nil && t.After(time.Now()) {
+				st.WarpQuotaPausedUntil = t.UTC().Format(time.RFC3339)
+				st.WarpQuotaPausedSeconds = int64(time.Until(t).Seconds())
+			}
+		} else if hz.Warp.QuotaPausedSecs > 0 {
+			st.WarpQuotaPausedUntil = time.Now().Add(time.Duration(hz.Warp.QuotaPausedSecs) * time.Second).UTC().Format(time.RFC3339)
+			st.WarpQuotaPausedSeconds = hz.Warp.QuotaPausedSecs
+		}
 		if hz.Warp.LastError != "" && st.Error == "" {
 			st.Error = hz.Warp.LastError
 		}

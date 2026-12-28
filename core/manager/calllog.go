@@ -58,6 +58,9 @@ type CallLogRecord struct {
 	// Channel 阶段 O：OpenCode 引擎通道 —— "warp"（匿名出口）/ "key"（zen|go 密钥）。
 	// 由 calllog_engine.go 从 stdout 的 channel/anonymous/tier 推导；旧记录为空。
 	Channel string `json:"channel,omitempty"`
+	// EgressKind 实际物理出口："warp" / "proxy" / "direct"（从 legs 的 @via 推导）。
+	// 匿名通道在 WARP 池空时会退到代理/直连，旧 Channel="warp" 会把兜底误算成 WARP。
+	EgressKind string `json:"egress_kind,omitempty"`
 	// ServingPort actual ingress port.
 	ServingPort string `json:"serving_port,omitempty"`
 	// RouteVerdict 路由结论：proxied / direct_by_design / direct_config_missing / direct_unexpected；空 = 旧记录或无法判定。

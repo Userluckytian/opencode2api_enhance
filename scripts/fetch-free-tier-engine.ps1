@@ -92,7 +92,8 @@ $PatchNames = @(
     "06-fallback-last.patch",
     "07-request-limit.patch",
     "08-pool-lifecycle.patch",
-    "09-warp-cooldown-revalidation.patch"
+    "09-warp-cooldown-revalidation.patch",
+    "10-precheck-retry-after.patch"
 )
 
 function Invoke-Native {
@@ -194,17 +195,18 @@ function Test-FinalPatched {
     if (-not (Test-Marker (Join-Path $SourceDir "internal\gateway\pool.go") "primaryCandidate")) { return $false }
     if (-not (Test-Marker (Join-Path $SourceDir "internal\gateway\upstream.go") "acquireAnonymousRequest")) { return $false }
     if (-not (Test-Marker (Join-Path $SourceDir "internal\gateway\health.go") "warp_init_failed")) { return $false }
-    # 09 是最后一个补丁，完成态应能通过反向校验；未知补丁或只应用到 08 的目录
+    if (-not (Test-Marker $warpPool "QuotaSpentError")) { return $false }
+    # 10 是最后一个补丁，完成态应能通过反向校验；未知补丁或只应用到 09 的目录
     # 不会被误判为完成态。
-    $patch9 = Join-Path $Root "third_party\opencode2api-win\patches\09-warp-cooldown-revalidation.patch"
-    if (Test-Path -LiteralPath $patch9 -PathType Leaf) {
+    $patch10 = Join-Path $Root "third_party\opencode2api-win\patches\10-precheck-retry-after.patch"
+    if (Test-Path -LiteralPath $patch10 -PathType Leaf) {
         Push-Location $SourceDir
         try {
-            $rev9 = Invoke-Native -FilePath "git" -Arguments @("apply", "--reverse", "--check", $patch9)
+            $rev10 = Invoke-Native -FilePath "git" -Arguments @("apply", "--reverse", "--check", $patch10)
         } finally {
             Pop-Location
         }
-        if ($rev9.Code -ne 0) { return $false }
+        if ($rev10.Code -ne 0) { return $false }
     }
     return $true
 }
@@ -312,7 +314,7 @@ if ($missingPatches.Count -gt 0) {
 
 # 补丁按顺序叠加后，01/05 的上下文会被后续补丁改写，无法在最终树上单独
 # reverse-check；-SkipClone 复用“已完成态”时改用源码标记、registration_proxies
-# 唯一性与 09 补丁反向校验。
+# 唯一性与 10 补丁反向校验。
 $alreadyPatched = $SkipClone -and (Test-FinalPatched -SourceDir $src)
 if ($alreadyPatched) {
     Write-Host "[1b/3] 复用目录已是补丁完成态（源码标记与 registration_proxies 唯一性校验通过），跳过补丁应用"
@@ -365,6 +367,7 @@ Assert-Contains (Join-Path $src "internal\gateway\upstream.go") "acquireAnonymou
 Assert-Contains $cfgFile "QuotaCooldownSeconds" "补丁未生效：$cfgFile 里没有 QuotaCooldownSeconds（WARP 冷却配置未落盘）"
 Assert-Contains $warpPoolFile "checkQuotaStrict" "补丁未生效：$warpPoolFile 里没有 checkQuotaStrict（冷却重验未生效）"
 Assert-Contains (Join-Path $src "internal\gateway\health.go") "warp_init_failed" "补丁未生效：internal\gateway\health.go 里没有 warp_init_failed"
+Assert-Contains $warpPoolFile "QuotaSpentError" "补丁未生效：internal\warp\pool.go 里没有 QuotaSpentError（precheck Retry-After 未生效）"
 
 # 版本来源：快照无 .git，不调用 git rev-parse；只有 clone 回退才在上面校验 HEAD。
 $sha = $Commit

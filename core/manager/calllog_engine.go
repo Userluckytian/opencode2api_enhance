@@ -74,6 +74,7 @@ type engineLeg struct {
 	Key    string
 	Status int
 	DurMS  int64
+	Via    string // legs 后缀 @...（如 warp:2a09:...、direct、脱敏代理标识），无则为空
 }
 
 // EngineStdoutLogPath 返回引擎 stdout 日志路径（含 request_routed 事件）。
@@ -146,20 +147,30 @@ func parseEngineLegs(s string) []engineLeg {
 	fields := strings.Fields(s)
 	out := make([]engineLeg, 0, len(fields))
 	for _, f := range fields {
-		parts := strings.Split(f, ":")
-		if len(parts) < 2 {
+		// 格式 `<key>:<status>:<ms>ms[@via]`；via 可能是 IPv6（含大量冒号），
+		// 所以只切前两个冒号，剩余整段保留为 ms+via。
+		c1 := strings.Index(f, ":")
+		if c1 <= 0 {
 			continue
 		}
-		st, err := strconv.Atoi(parts[1])
+		rest := f[c1+1:]
+		c2 := strings.Index(rest, ":")
+		stPart, tail := rest, ""
+		if c2 >= 0 {
+			stPart, tail = rest[:c2], rest[c2+1:]
+		}
+		st, err := strconv.Atoi(stPart)
 		if err != nil {
 			continue
 		}
-		leg := engineLeg{Key: parts[0], Status: st}
-		if len(parts) >= 3 {
-			ms := strings.TrimSuffix(parts[2], "ms")
-			if v, err := strconv.ParseInt(ms, 10, 64); err == nil {
-				leg.DurMS = v
-			}
+		leg := engineLeg{Key: f[:c1], Status: st}
+		if at := strings.Index(tail, "@"); at >= 0 {
+			leg.Via = tail[at+1:]
+			tail = tail[:at]
+		}
+		ms := strings.TrimSuffix(tail, "ms")
+		if v, err := strconv.ParseInt(ms, 10, 64); err == nil {
+			leg.DurMS = v
 		}
 		out = append(out, leg)
 	}
@@ -236,6 +247,12 @@ func engineRecordFromLine(raw engineLogLine) CallLogRecord {
 	switch {
 	case raw.Anonymous || strings.EqualFold(raw.Channel, "anonymous"):
 		rec.Vendor = "opencode"
+		// 旧 Channel 字段保留（历史语义：匿名层="warp"），但真实物理出口另存 EgressKind：
+		// WARP 池空时匿名请求会退到 @proxy / @direct，不能把兜底算成 WARP。
+		rec.EgressKind = egressKindFromLegs(legs)
+		if rec.EgressKind == "" {
+			rec.EgressKind = "warp"
+		}
 		rec.Channel = "warp"
 	case raw.Channel != "" || raw.Tier != "":
 		if raw.Tier != "" {
@@ -244,6 +261,9 @@ func engineRecordFromLine(raw engineLogLine) CallLogRecord {
 			rec.Vendor = "opencode"
 		}
 		rec.Channel = "key"
+		if k := egressKindFromLegs(legs); k != "" {
+			rec.EgressKind = k
+		}
 	default:
 		rec.Vendor = "opencode"
 		// 旧日志无 channel/tier/anonymous：留空，由前端按 vendor 兜底推断。
@@ -266,6 +286,25 @@ func engineRecordFromLine(raw engineLogLine) CallLogRecord {
 		rec.ErrMsg = engineErrText(raw, legs, upstream, status)
 	}
 	return rec
+}
+
+
+// egressKindFromLegs 从最后一跳的 @via 推导真实出口：warp / proxy / direct。
+func egressKindFromLegs(legs []engineLeg) string {
+	for i := len(legs) - 1; i >= 0; i-- {
+		via := legs[i].Via
+		if via == "" {
+			continue
+		}
+		if strings.HasPrefix(via, "warp:") {
+			return "warp"
+		}
+		if strings.HasPrefix(via, "direct") {
+			return "direct"
+		}
+		return "proxy"
+	}
+	return ""
 }
 
 // engineEvents 把 legs 展开成前端可读的事件时间线。

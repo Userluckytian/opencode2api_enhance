@@ -18,13 +18,13 @@ function pct(n: number, total: number): string {
   return `${Math.round((n / total) * 100)}%`
 }
 
-function Bar({ label, bucket, total, tone }: { label: string; bucket: Bucket; total: number; tone: 'warp' | 'key' | 'other' }) {
+function Bar({ label, bucket, total, tone }: { label: string; bucket: Bucket; total: number; tone: 'warp' | 'fallback' | 'key' | 'other' }) {
   const rate = bucket.requests > 0 ? Math.round((bucket.ok / bucket.requests) * 100) : 0
-  const barCls = tone === 'warp' ? 'bg-violet-500' : tone === 'key' ? 'bg-emerald-500' : 'bg-zinc-400'
+  const barCls = tone === 'warp' ? 'bg-violet-500' : tone === 'fallback' ? 'bg-sky-500' : tone === 'key' ? 'bg-emerald-500' : 'bg-zinc-400'
   return (
     <div className="rounded-xl border border-zinc-100 bg-zinc-50/60 p-3">
       <div className="flex items-center justify-between gap-2">
-        <span className={clsx('text-[12.5px] font-medium', tone === 'warp' ? 'text-violet-700' : tone === 'key' ? 'text-emerald-700' : 'text-zinc-600')}>
+        <span className={clsx('text-[12.5px] font-medium', tone === 'warp' ? 'text-violet-700' : tone === 'fallback' ? 'text-sky-700' : tone === 'key' ? 'text-emerald-700' : 'text-zinc-600')}>
           {label}
         </span>
         <span className="text-[11px] text-zinc-500 tabular-nums">
@@ -71,17 +71,20 @@ export default function ChannelStatsCard() {
   // 通道占比只以引擎记录（warp+key）为分母，不含自定义源，避免低估。
   const engineTotal = stats?.engine_total ?? 0
   const warp = stats?.warp ?? { requests: 0, ok: 0, fail: 0 }
+  const fallback = stats?.fallback ?? { requests: 0, ok: 0, fail: 0 }
   const key = stats?.key ?? { requests: 0, ok: 0, fail: 0 }
   const other = stats?.other ?? { requests: 0, ok: 0, fail: 0 }
 
   let conclusion = '暂无引擎调用记录'
   if (engineTotal > 0) {
-    if (warp.requests === 0) {
-      conclusion = '当前未走 WARP 匿名通道，全部引擎请求都落在 key 通道'
-    } else if (key.requests === 0) {
-      conclusion = '当前全部走 WARP 匿名通道，未消耗 key 额度'
+    if (warp.requests === 0 && fallback.requests > 0) {
+      conclusion = `WARP 出口未承载请求：${fallback.requests} 次匿名请求退到了代理/直连兜底（成功率 ${Math.round((fallback.ok / fallback.requests) * 100)}%）`
+    } else if (warp.requests === 0 && key.requests > 0) {
+      conclusion = '当前引擎请求都走 key 通道，未走 WARP 出口'
+    } else if (fallback.requests === 0 && key.requests === 0) {
+      conclusion = '当前引擎请求全部从 WARP 出口发出'
     } else {
-      conclusion = `引擎请求中 key 通道占 ${pct(key.requests, engineTotal)}、WARP 匿名通道占 ${pct(warp.requests, engineTotal)}`
+      conclusion = `引擎请求中 WARP 出口 ${pct(warp.requests, engineTotal)}、匿名兜底（代理/直连）${pct(fallback.requests, engineTotal)}、key ${pct(key.requests, engineTotal)}`
     }
   }
 
@@ -111,8 +114,9 @@ export default function ChannelStatsCard() {
         </div>
       ) : (
         <>
-          <div className="grid gap-2 sm:grid-cols-3">
-            <Bar label="WARP 匿名通道" bucket={warp} total={engineTotal} tone="warp" />
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            <Bar label="WARP 出口（实际走 WARP）" bucket={warp} total={engineTotal} tone="warp" />
+            <Bar label="匿名兜底（代理 / 直连）" bucket={fallback} total={engineTotal} tone="fallback" />
             <Bar label="key 通道" bucket={key} total={engineTotal} tone="key" />
             <Bar label="其它 / 非引擎" bucket={other} total={total} tone="other" />
           </div>
@@ -125,7 +129,7 @@ export default function ChannelStatsCard() {
             )}
           </div>
           <div className="mt-1.5 text-[11px] text-zinc-400">
-            占比以引擎记录（warp+key 共 {engineTotal} 条）为分母，另有 {other.requests} 条非引擎调用（自定义源 / 插件供应商）单独列出、不计入通道占比。数据来自调用日志现算（只读）；匿名通道 = 引擎 stdout 的 channel=anonymous，key 通道 = channel=key（zen/go）。
+            占比以引擎记录（WARP + 兜底 + key 共 {engineTotal} 条）为分母，另有 {other.requests} 条非引擎调用（自定义源 / 插件供应商）单独列出。按请求日志 legs 末跳 @出口 判定真实物理路径：@warp: = WARP 出口，@direct 或代理地址 = 兜底。
           </div>
         </>
       )}

@@ -22,18 +22,30 @@ type ChannelBucket struct {
 // ChannelStats 通道统计响应。
 type ChannelStats struct {
 	Total       int           `json:"total"`        // 全部调用日志条数
-	EngineTotal int           `json:"engine_total"` // 引擎记录条数 = warp+key（占比分母）
-	Warp        ChannelBucket `json:"warp"`
+	EngineTotal int           `json:"engine_total"` // 引擎记录条数 = warp+fallback+key
+	Warp        ChannelBucket `json:"warp"`         // 实际从 WARP 出口发出的请求
+	Fallback    ChannelBucket `json:"fallback"`     // 匿名通道退到代理/直连（非 WARP 出口）
 	Key         ChannelBucket `json:"key"`
 	Other       ChannelBucket `json:"other"`
 	Inferred    int           `json:"inferred"`     // 旧日志按 vendor 推断的条数
 	GeneratedAt string        `json:"generated_at"` // RFC3339
 }
 
-// channelOf 把一条调用日志归到 "warp" / "key" / "other"，并标注是否推断。
-// 只把 OpenCode 引擎记录纳入 warp/key：自定义源 / 插件供应商一律 other。
+// channelOf 把一条调用日志归到 "warp" / "fallback" / "key" / "other"，并标注是否推断。
+// 只把 OpenCode 引擎记录纳入引擎桶：自定义源 / 插件供应商一律 other。
 func channelOf(r *CallLogRecord) (string, bool) {
-	if r.Channel == "warp" || r.Channel == "key" {
+	if r.Channel == "key" {
+		return r.Channel, false
+	}
+	if r.EgressKind != "" {
+		switch r.EgressKind {
+		case "warp":
+			return "warp", false
+		case "proxy", "direct":
+			return "fallback", false
+		}
+	}
+	if r.Channel == "warp" {
 		return r.Channel, false
 	}
 	// 旧日志无 Channel：只认明确来自 OpenCode 引擎的记录。
@@ -67,6 +79,8 @@ func (m *Manager) ComputeChannelStats() ChannelStats {
 		switch bucket {
 		case "warp":
 			b = &st.Warp
+		case "fallback":
+			b = &st.Fallback
 		case "key":
 			b = &st.Key
 		default:
@@ -79,7 +93,7 @@ func (m *Manager) ComputeChannelStats() ChannelStats {
 			b.Fail++
 		}
 	}
-	st.EngineTotal = st.Warp.Requests + st.Key.Requests
+	st.EngineTotal = st.Warp.Requests + st.Fallback.Requests + st.Key.Requests
 	return st
 }
 

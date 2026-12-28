@@ -273,6 +273,8 @@ export default function DiagPage({
                     <td className="px-3 py-2">
                       {c.ok ? (
                         <CheckCircle2 size={15} className="text-green-600" />
+                      ) : c.name === 'engine' && engine?.running ? (
+                        <AlertTriangle size={15} className="text-amber-500" />
                       ) : (
                         <XCircle size={15} className="text-red-500" />
                       )}
@@ -309,16 +311,17 @@ export default function DiagPage({
             ] as const).map(([name, label]) => {
               const c = diag.checks.find((x) => x.name === name)
               const port = (c?.target || '').split(':').pop() || '—'
+              const isDegradedEngine = name === 'engine' && !c?.ok && Boolean(engine?.running)
               return (
                 <div key={name} className="rounded-xl border border-zinc-200 bg-zinc-50/60 px-3 py-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[12.5px] font-medium text-zinc-700">{label}</span>
-                    <span className={clsx('text-[11px] rounded px-1.5 py-0.5', c?.ok ? 'bg-green-50 text-green-700' : 'bg-rose-50 text-rose-700')}>
-                      {c ? (c.ok ? '正常' : '异常') : '未检查'}
+                    <span className={clsx('text-[11px] rounded px-1.5 py-0.5', c?.ok ? 'bg-green-50 text-green-700' : isDegradedEngine ? 'bg-amber-50 text-amber-700' : 'bg-rose-50 text-rose-700')}>
+                      {c ? (c.ok ? '正常' : isDegradedEngine ? '降级（进程在线）' : '异常') : '未检查'}
                     </span>
                   </div>
                   <div className="mt-1 font-mono text-[13px] text-zinc-800">{port}</div>
-                  {c?.detail && <div className="mt-0.5 truncate text-[11px] text-zinc-400" title={c.detail}>{c.detail}</div>}
+                  {c?.detail && <div className="mt-0.5 line-clamp-3 break-all text-[11px] text-zinc-400" title={c.detail}>{c.detail}</div>}
                 </div>
               )
             })}
@@ -338,10 +341,10 @@ export default function DiagPage({
           <span
             className={clsx(
               'px-2 py-0.5 rounded-full text-[11px] font-medium',
-              engine?.running ? 'bg-green-50 text-green-700' : 'bg-zinc-100 text-zinc-500',
+              engine?.running && engine.state === 'ready' ? 'bg-green-50 text-green-700' : engine?.running && engine.state === 'degraded' ? 'bg-amber-50 text-amber-700' : engine?.state === 'starting' ? 'bg-amber-50 text-amber-700' : engine?.state === 'failed' ? 'bg-red-50 text-red-600' : 'bg-zinc-100 text-zinc-500',
             )}
           >
-            {engine?.state ?? '未知'}
+            {engine?.state === 'ready' ? '运行中' : engine?.state === 'degraded' ? '降级（WARP 未就绪）' : engine?.state === 'starting' ? '启动中' : engine?.state === 'failed' ? '异常' : engine?.state === 'stopped' ? '已停止' : engine?.state ?? '未知'}
           </span>
         </div>
         <div className="grid grid-cols-4 gap-3">
@@ -350,6 +353,16 @@ export default function DiagPage({
           <Stat label="WARP" value={engine?.warp_status ?? '—'} />
           <Stat label="出口 活跃/冷却" value={`${engine?.warp_active ?? 0} / ${engine?.warp_cooling ?? 0}`} />
         </div>
+        {engine?.warp_quota_paused_until ? (
+          <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[12px] text-amber-900">
+            上游匿名免费额度限流（429）：引擎已按上游 Retry-After 暂停注册/重验，预计{' '}
+            <b>{new Date(engine.warp_quota_paused_until).toLocaleTimeString()}</b> 自动恢复，无需反复重启。
+          </div>
+        ) : engine?.error && engine.state !== 'ready' ? (
+          <div className="mt-3 rounded-lg bg-zinc-50 border border-zinc-200 px-3 py-2 text-[12px] text-zinc-600 break-all">
+            最近原因：{engine.error}
+          </div>
+        ) : null}
 
         {/* 出口池按需扩容：额度主要绑 session，出口多不等于额度多，
             所以默认只开 2~4 个；并发不够时在这里手动加。 */}
@@ -366,7 +379,7 @@ export default function DiagPage({
             </button>
           ))}
           <span className="text-[11px] text-zinc-400">
-            改完需重建引擎配置并重启（每个出口注册 10~90s）
+            改完需重建引擎配置并重启（上游额度限流期间扩容无意义）
           </span>
         </div>
       </div>

@@ -83,7 +83,7 @@ function phaseBadge(phase: string): [string, string] | null {
     case 'degraded':
       return ['bg-amber-50 text-amber-700', '未满 · 暂未在补池']
     case 'empty':
-      return ['bg-red-50 text-red-600', '⛔ 无可用出口 · 等冷却到期或换网络环境后重启']
+      return ['bg-red-50 text-red-600', '⛔ 无可用出口']
     default:
       return null // 旧引擎没有该字段：不显示相位
   }
@@ -180,7 +180,7 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
         const s = await api.freeTierEngineRestartAsync()
         setStatus(s)
         setRestartingAt(Date.now())
-        toast('引擎正在重启（WARP 首次出口注册最长 90s）', true)
+        toast('引擎正在重启（首次 WARP 注册中）', true)
         return
       }
       const fn = kind === 'start' ? api.freeTierEngineStart : api.freeTierEngineStop
@@ -195,8 +195,9 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
     }
   }
 
-  // 重启窗口轮询：先确认停过（phase 1），再等 running && healthy（phase 2）。
-  // 只看 running 会闪现「已完成」假象；8s 宽限兜底「快到没观察到停止」的重启。
+  // 重启窗口轮询：先确认停过（phase 1），再等进程起来且引擎完成初始化（phase 2）。
+  // 注意：WARP 池限流/初始化失败时引擎会以 degraded 启动（running=true, healthy=false）。
+  // 若只等 healthy=true 会一直转圈到超时；此时等「完成重启且非 starting」（degraded 收尾）并展示原因。
   useEffect(() => {
     if (!restartingAt) return
     const startedAt = restartingAt
@@ -213,12 +214,16 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
         const st = await api.freeTierEngineStatus()
         if (!alive) return
         setStatus(st)
-        const up = st.running && st.healthy
+        // 引擎进程监听就绪且管理器重启流程已收尾（含 degraded：WARP 池暂未就绪但进程活着）
+        const up = st.running && !st.restarting && st.state !== 'starting'
         if (!up) sawDown = true
         if (!sawDown && elapsed < 8000) return
         if (up && (sawDown || elapsed >= 8000)) {
           setRestartingAt(0)
           void reload()
+          if (!st.healthy && st.error) {
+            toast(`引擎已启动，但 WARP 暂未就绪：${st.error}`, false)
+          }
         }
       } catch {
         // 连不上 = 引擎已停（phase 1 达成）
@@ -500,7 +505,14 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
         ) : null}
 
         {/* WARP 未初始化/不可用：配置了 WARP 但引擎没有可用池时明确提示原因 */}
-        {warpUnavailable ? (
+        {status?.warp_quota_paused_until ? (
+          <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2.5 text-[12.5px] text-amber-900 leading-relaxed">
+            <b>上游匿名免费额度限流中（429）</b>：引擎已按上游给的 Retry-After 暂停注册与重验，预计{' '}
+            <b>{new Date(status.warp_quota_paused_until).toLocaleTimeString()}</b>（{fmtRel(status.warp_quota_paused_until)}）自动恢复。
+            <div className="mt-1 text-[12px] text-amber-800">期间反复点重启不会提前恢复；恢复后出口会自动补池。</div>
+          </div>
+        ) : null}
+        {warpUnavailable && !status?.warp_quota_paused_until ? (
           <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[12px] text-amber-900">
             WARP 未初始化或不可用：{status?.error || '后台重试中'}
           </div>
@@ -520,7 +532,7 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
         ) : null}
 
         {/* 池空才出现的行动指引；退避/补池中不显示（那是自愈，不该催用户动手） */}
-        {noUsableExit ? (
+        {noUsableExit && !status?.warp_quota_paused_until ? (
           <div className="mt-3 rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-[12px] text-red-700">
             当前没有可用出口（冷却 {warpCooling} 个）：请求会立即返回失败。处理：① 等冷却到期；② 换出口代理/注册源后重启引擎；③ 接上可用的 IPv6/代理网络。
           </div>

@@ -78,7 +78,7 @@ func runDiag(ctx context.Context, m *manager.Manager) DiagReport {
 
 	// 2) 免费层引擎（40080）：从状态里拿端口，避免重复推导
 	st := m.FreeTierEngineStatus()
-	rep.Checks = append(rep.Checks, probeHealthz(ctx, st.Port))
+	rep.Checks = append(rep.Checks, probeEngineStatus(ctx, st))
 
 	// 3) 供应商服务（30080）
 	view := m.ConfigViewOf()
@@ -98,49 +98,42 @@ func runDiag(ctx context.Context, m *manager.Manager) DiagReport {
 	return rep
 }
 
-// probeHealthz 检查引擎 /healthz（返回 ready + models 数量）。
-func probeHealthz(ctx context.Context, port uint16) DiagCheck {
-	target := fmt.Sprintf("127.0.0.1:%d", port)
+// probeEngineStatus 检查引擎可用状态。直接复用 FreeTierEngineStatus() 的解析结果，
+// 区分「进程未运行 / 重启窗口反代 502 / 引擎活着但 WARP 池不可用（503）」，不再只甩一个 HTTP 状态码。
+func probeEngineStatus(ctx context.Context, st manager.FreeTierEngineStatus) DiagCheck {
+	target := fmt.Sprintf("127.0.0.1:%d", st.Port)
 	chk := DiagCheck{Name: "engine", Target: target}
 	start := time.Now()
 	defer func() { chk.DurationMS = time.Since(start).Milliseconds() }()
 
-	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, "http://"+target+"/healthz", nil)
-	if err != nil {
-		chk.Detail = err.Error()
+	if st.Running {
+		chk.OK = st.Healthy
+		detail := fmt.Sprintf("运行中 · ready=%v · 模型 %d/%d · WARP 活跃 %d/%d",
+			st.Healthy, st.ModelShown, st.ModelTotal, st.WarpActive, st.WarpSize)
+		if st.WarpQuotaPausedUntil != "" {
+			if t, err := time.Parse(time.RFC3339, st.WarpQuotaPausedUntil); err == nil {
+				detail += fmt.Sprintf(" · 上游额度限流冷却至 %s", t.Local().Format("15:04:05"))
+			}
+		} else if st.Error != "" {
+			detail += " · 原因: " + st.Error
+		}
+		chk.Detail = detail
 		return chk
 	}
+	// st.Running=false：区分端口没人听 vs 反代未通
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, "http://"+target+"/healthz", nil)
 	resp, err := diagHTTPClient.Do(req)
 	if err != nil {
-		chk.Detail = "引擎未响应（未启动或端口被占）"
+		chk.Detail = "引擎未启动或正在重启（40080 无响应）"
 		return chk
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		chk.Detail = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		return chk
+	chk.Detail = fmt.Sprintf("引擎未就绪（HTTP %d；反代在线，若刚点重启请等 WARP 首次注册）", resp.StatusCode)
+	if st.Error != "" {
+		chk.Detail += " · " + st.Error
 	}
-	var hz struct {
-		Ready  bool   `json:"ready"`
-		Status string `json:"status"`
-		Models struct {
-			Total   int `json:"total"`
-			Exposed int `json:"exposed"`
-		} `json:"models"`
-		Warp struct {
-			Status string `json:"status"`
-			Active int    `json:"active"`
-		} `json:"warp"`
-	}
-	if json.NewDecoder(resp.Body).Decode(&hz) != nil {
-		chk.Detail = "响应不是合法 JSON"
-		return chk
-	}
-	chk.OK = hz.Ready
-	chk.Detail = fmt.Sprintf("ready=%v status=%s models=%d/%d warp=%s(%d)",
-		hz.Ready, hz.Status, hz.Models.Exposed, hz.Models.Total, hz.Warp.Status, hz.Warp.Active)
 	return chk
 }
 
