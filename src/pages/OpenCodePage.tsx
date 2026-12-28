@@ -22,6 +22,7 @@ import {
   type DirectProbeResult,
   type FreeTierEngineStatus,
   type FreeTierModelsView,
+  type WarpCooldownState,
   type WarpSample,
 } from '../lib/api'
 import ClashRegModal from '../components/ClashRegModal'
@@ -59,9 +60,10 @@ function fmtRel(ts?: string): string {
   return `${Math.round(hr / 24)} 天后`
 }
 
-/** 引擎状态徽章：ready / starting / failed / stopped。 */
+/** 引擎状态徽章：ready / degraded / starting / failed / stopped。 */
 function stateBadge(state: string, running: boolean): [string, string] {
   if (state === 'ready' && running) return ['bg-green-50 text-green-700', '运行中']
+  if (state === 'degraded') return ['bg-amber-50 text-amber-700', '降级']
   if (state === 'starting') return ['bg-amber-50 text-amber-700', '启动中']
   if (state === 'failed') return ['bg-red-50 text-red-600', '异常']
   return ['bg-zinc-100 text-zinc-500', '已停止']
@@ -111,6 +113,7 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
   const [clashKnown, setClashKnown] = useState(false)
   const [directProbe, setDirectProbe] = useState<DirectProbeResult | null>(null)
   const [startingDirect, setStartingDirect] = useState(false)
+  const [warpCooldown, setWarpCooldown] = useState<WarpCooldownState | null>(null)
 
   useEffect(() => {
     restartingAtRef.current = restartingAt
@@ -123,10 +126,11 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
   }, [])
 
   const reload = useCallback(async () => {
-    // 并行拉引擎状态与 Clash 接管状态。
-    const [sRes, cRes] = await Promise.allSettled([
+    // 并行拉引擎状态、Clash 接管状态与冷却账本。
+    const [sRes, cRes, wcRes] = await Promise.allSettled([
       api.freeTierEngineStatus(),
       api.clashRegStatus(),
+      api.freeTierWarpCooldown(),
     ])
     if (!aliveRef.current) return
     if (sRes.status === 'fulfilled') setStatus(sRes.value)
@@ -138,6 +142,8 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
       // 404/旧后端：clashKnown 保持 false，界面退回本轮之前的行为。
       setClashReg(null)
     }
+    if (wcRes.status === 'fulfilled') setWarpCooldown(wcRes.value)
+    else setWarpCooldown(null)
     try {
       const mv = await api.freeTierModels()
       // 重启窗口内端口没监听时的 transport 错误不覆盖已有列表（避免列表闪红）。
@@ -259,11 +265,15 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
 
   const [stateCls, stateText] = stateBadge(status?.state ?? 'stopped', status?.running ?? false)
   const engineRestarting = restartingAt > 0 || Boolean(status?.restarting)
-  const warpTarget = status?.warp_size ?? 0
+  const warpExpected = status?.egress_mode === 'warp' || Boolean(status?.warp_state) || Boolean(status?.warp_status)
+  const warpTarget = status?.warp_size || (warpExpected ? (status?.warp_pool_effective ?? 0) : 0)
   const warpReady = status?.warp_active ?? 0
   const warpStandby = status?.warp_standby ?? 0
   const warpCooling = status?.warp_cooling ?? 0
-  const phase = engineRestarting ? '' : warpPoolPhase(status)
+  const warpUnavailable = status?.warp_state === 'unavailable' || status?.warp_status === 'unavailable'
+  const phase = engineRestarting
+    ? ''
+    : warpPoolPhase(status) || (warpExpected && !warpUnavailable && warpReady === 0 ? 'empty' : '')
   const [phaseCls, phaseText] = phaseBadge(phase) ?? ['', '']
   const noUsableExit = !engineRestarting && phase === 'empty'
   // 三态阶梯（直连起步）：
@@ -375,9 +385,11 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
                 'w-1.5 h-1.5 rounded-full',
                 engineRestarting || status?.state === 'starting'
                   ? 'bg-amber-500 animate-pulse'
-                  : status?.running
-                    ? 'bg-green-500'
-                    : 'bg-zinc-400',
+                  : status?.state === 'degraded'
+                    ? 'bg-amber-500'
+                    : status?.running
+                      ? 'bg-green-500'
+                      : 'bg-zinc-400',
               )}
             />
             {engineRestarting ? '重启中' : status?.state === 'starting' ? '启动中' : stateText}
@@ -454,14 +466,14 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
           </div>
         ) : null}
 
-        {/* WARP 出口池计数一行 */}
-        {warpTarget > 0 ? (
+        {/* WARP 出口池计数一行：WARP 模式下即使池空/初始化失败也保留，避免整块消失 */}
+        {warpTarget > 0 || warpExpected ? (
           <div className="mt-3 flex items-center gap-4 text-[12.5px] text-zinc-600 flex-wrap">
             <span className="inline-flex items-center gap-1.5 text-teal-700 font-medium">
               <Waves size={14} /> 出口池
             </span>
             <span>
-              就绪 <b className={warpReady > 0 ? 'text-green-700' : 'text-red-600'}>{warpReady}</b>/{warpTarget}
+              就绪 <b className={warpReady > 0 ? 'text-green-700' : 'text-red-600'}>{warpReady}</b>/{warpTarget || '—'}
             </span>
             <span>
               待命 <b>{warpStandby}</b>
@@ -474,17 +486,35 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
             <span>
               冷却 <b className={warpCooling > 0 ? 'text-amber-700' : ''}>{warpCooling}</b>
             </span>
+            {warpCooldown?.exists ? (
+              <span title={warpCooldown.path}>
+                账本 <b className={warpCooldown.cooling > 0 ? 'text-amber-700' : ''}>{warpCooldown.cooling}</b> 个
+                {warpCooldown.earliest_until ? `（最早 ${fmtRel(warpCooldown.earliest_until)}到期）` : ''}
+                {(warpCooldown.expired ?? 0) > 0 ? ` · 已过期 ${warpCooldown.expired}` : ''}
+              </span>
+            ) : null}
             <PoolSparkline history={status?.warp_history ?? []} />
           </div>
         ) : null}
 
-        {/* 自动降级提示。reason 可能带「未做降级」这类说明性文案（管理器记录过
-            strikes 但最终保持 WARP 模式），那种情况不是故障，显示出来只会与
-            「已降级为直连」的标题互相矛盾——按 reason 过滤掉。 */}
-        {status?.warp_fallback?.applied && !status.warp_fallback.reason?.includes('未做降级') ? (
-          <div className="mt-3 rounded-lg bg-orange-50 border border-orange-200 px-3 py-2 text-[12px] text-orange-800">
-            WARP 已自动降级为直连（{status.warp_fallback.reason || '出口池连续为空'}）；出口恢复后可在设置里重新启用。
+        {/* WARP 未初始化/不可用：配置了 WARP 但引擎没有可用池时明确提示原因 */}
+        {warpUnavailable ? (
+          <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[12px] text-amber-900">
+            WARP 未初始化或不可用：{status?.error || '后台重试中'}
           </div>
+        ) : null}
+
+        {/* 自动降级提示：reason 含「未做降级」时仍展示为提示（不是已降级），不再静默过滤 */}
+        {status?.warp_fallback?.applied ? (
+          status.warp_fallback.reason?.includes('未做降级') ? (
+            <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[12px] text-amber-800">
+              WARP 持续为空（{status.warp_fallback.reason || '出口池连续为空'}）；已保持 WARP 模式，出口恢复后自动补池。
+            </div>
+          ) : (
+            <div className="mt-3 rounded-lg bg-orange-50 border border-orange-200 px-3 py-2 text-[12px] text-orange-800">
+              WARP 已自动降级为直连（{status.warp_fallback.reason || '出口池连续为空'}）；出口恢复后可在设置里重新启用。
+            </div>
+          )
         ) : null}
 
         {/* 池空才出现的行动指引；退避/补池中不显示（那是自愈，不该催用户动手） */}

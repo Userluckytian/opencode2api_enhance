@@ -809,8 +809,12 @@ export type WarpFallbackStatus = {
 export type WarpCooldownState = {
   /** 冷却账本文件路径 */
   path: string
-  /** 仍在冷却期内的出口前缀数（24h 黑名单） */
+  /** 仍在冷却期内的出口前缀数（只计未到期） */
   cooling: number
+  /** 已过期但尚未被引擎清理的条目数 */
+  expired: number
+  /** 未到期条目中最早到期时间（RFC3339；无为空） */
+  earliest_until?: string
   /** 账本文件是否存在 */
   exists: boolean
   /** 账本存在但解析失败（引擎会当空状态处理） */
