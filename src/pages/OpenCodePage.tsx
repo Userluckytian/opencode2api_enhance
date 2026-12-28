@@ -215,7 +215,7 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
         if (!alive) return
         setStatus(st)
         // 引擎进程监听就绪且管理器重启流程已收尾（含 degraded：WARP 池暂未就绪但进程活着）
-        const up = st.running && !st.restarting && st.state !== 'starting'
+        const up = st.running && !st.restarting && st.state !== 'starting' && st.state !== 'stopping'
         if (!up) sawDown = true
         if (!sawDown && elapsed < 8000) return
         if (up && (sawDown || elapsed >= 8000)) {
