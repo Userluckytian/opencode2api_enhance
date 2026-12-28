@@ -761,7 +761,6 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 			LastError    string          `json:"last_error"`
 			// 兼容引擎输出的 UTC（无时区偏移的小数秒或标准 RFC3339），统一用 string 接收再归一化。
 			QuotaPausedUntil string `json:"quota_paused_until"`
-			QuotaPausedSecs  int64  `json:"quota_paused_seconds"`
 		} `json:"warp"`
 	}
 	if json.Unmarshal(body, &hz) != nil {
@@ -806,10 +805,8 @@ func (m *Manager) FreeTierEngineStatus() FreeTierEngineStatus {
 				st.WarpQuotaPausedUntil = t.UTC().Format(time.RFC3339)
 				st.WarpQuotaPausedSeconds = int64(time.Until(t).Seconds())
 			}
-		} else if hz.Warp.QuotaPausedSecs > 0 {
-			st.WarpQuotaPausedUntil = time.Now().Add(time.Duration(hz.Warp.QuotaPausedSecs) * time.Second).UTC().Format(time.RFC3339)
-			st.WarpQuotaPausedSeconds = hz.Warp.QuotaPausedSecs
 		}
+
 		if hz.Warp.LastError != "" && st.Error == "" {
 			st.Error = hz.Warp.LastError
 		}

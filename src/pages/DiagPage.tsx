@@ -341,10 +341,10 @@ export default function DiagPage({
           <span
             className={clsx(
               'px-2 py-0.5 rounded-full text-[11px] font-medium',
-              engine?.running && engine.state === 'ready' ? 'bg-green-50 text-green-700' : engine?.running && engine.state === 'degraded' ? 'bg-amber-50 text-amber-700' : engine?.state === 'starting' ? 'bg-amber-50 text-amber-700' : engine?.state === 'failed' ? 'bg-red-50 text-red-600' : 'bg-zinc-100 text-zinc-500',
+              engine?.running && engine.state === 'ready' ? 'bg-green-50 text-green-700' : engine?.running && engine.state === 'degraded' ? 'bg-amber-50 text-amber-700' : engine?.state === 'starting' ? 'bg-amber-50 text-amber-700' : engine?.state === 'stopped' ? 'bg-zinc-100 text-zinc-500' : 'bg-red-50 text-red-600',
             )}
           >
-            {engine?.state === 'ready' ? '运行中' : engine?.state === 'degraded' ? '降级（WARP 未就绪）' : engine?.state === 'starting' ? '启动中' : engine?.state === 'failed' ? '异常' : engine?.state === 'stopped' ? '已停止' : engine?.state ?? '未知'}
+            {engine?.state === 'ready' ? (engine.running ? '运行中' : '异常（反代未通）') : engine?.state === 'degraded' ? '降级（WARP 未就绪）' : engine?.state === 'starting' ? '启动中' : engine?.state === 'stopped' ? '已停止' : '异常'}
           </span>
         </div>
         <div className="grid grid-cols-4 gap-3">

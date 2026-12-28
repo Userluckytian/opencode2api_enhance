@@ -58,10 +58,10 @@ index 111de8e..88f7a15 100644
  
  	modelStatus := "ready"
 diff --git a/internal/gateway/probe.go b/internal/gateway/probe.go
-index 7e374a0..17f5b7f 100644
+index 7e374a0..d600c70 100644
 --- a/internal/gateway/probe.go
 +++ b/internal/gateway/probe.go
-@@ -425,15 +425,16 @@ func (g *Gateway) verifyWARPEgress(ctx context.Context, dial warp.DialFunc) erro
+@@ -425,15 +425,25 @@ func (g *Gateway) verifyWARPEgress(ctx context.Context, dial warp.DialFunc) erro
  		return nil
  	}
  	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
@@ -74,14 +74,24 @@ index 7e374a0..17f5b7f 100644
 -		g.logger.Info("WARP precheck response", "component", "warp", "event", "precheck_response", "status", resp.StatusCode, "body", text)
 +		g.logger.Info("WARP precheck response", "component", "warp", "event", "precheck_response", "status", resp.StatusCode, "retry_after_seconds", int(retryAfter.Round(time.Second).Seconds()), "body", text)
  	}
- 	if isFreeUsageLimit(resp.StatusCode, snippet) || isNetworkAbuseBlock(resp.StatusCode, snippet) {
+-	if isFreeUsageLimit(resp.StatusCode, snippet) || isNetworkAbuseBlock(resp.StatusCode, snippet) {
 -		return fmt.Errorf("%w: HTTP %d %s", warp.ErrEgressSpent, resp.StatusCode, strings.TrimSpace(string(snippet)))
-+		return &warp.QuotaSpentError{RetryAfter: retryAfter}
++	freeLimit := isFreeUsageLimit(resp.StatusCode, snippet)
++	if freeLimit || isNetworkAbuseBlock(resp.StatusCode, snippet) {
++		snippetStr := strings.TrimSpace(string(snippet))
++		if len(snippetStr) > 200 {
++			snippetStr = snippetStr[:200]
++		}
++		ra := time.Duration(0)
++		if freeLimit {
++			ra = retryAfter
++		}
++		return &warp.QuotaSpentError{RetryAfter: ra, GlobalQuota: freeLimit, Status: resp.StatusCode, Body: snippetStr}
  	}
  	return fmt.Errorf("precheck status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
  }
 diff --git a/internal/gateway/runtime.go b/internal/gateway/runtime.go
-index c29b3d9..6a0bd0f 100644
+index c29b3d9..7fe5247 100644
 --- a/internal/gateway/runtime.go
 +++ b/internal/gateway/runtime.go
 @@ -26,7 +26,11 @@ import (
@@ -126,7 +136,7 @@ index c29b3d9..6a0bd0f 100644
  		}
  		source = prefix.Masked()
  	}
-@@ -379,7 +387,15 @@ func (m *RuntimeController) selectWARP(cfg config.Config, warpDeadline time.Dura
+@@ -379,7 +387,18 @@ func (m *RuntimeController) selectWARP(cfg config.Config, warpDeadline time.Dura
  	defer cancel()
  	pool, err := warp.NewWithOptions(ctx, m.logger, warp.Options{Size: cfg.Warp.PoolSize, Stack: warp.Stack(cfg.Warp.Stack), SourceIPv6: source, RegistryProxy: registryProxyURL(cfg), RegistrationProxies: registrationProxyURLs(cfg), StatePath: warpStatePath(m.configPath), TUN: cfg.Warp.TUN, SocksUDP: cfg.Warp.SocksUDP, QuotaCooldown: time.Duration(cfg.Warp.QuotaCooldownSeconds) * time.Second, RecheckInterval: time.Duration(cfg.Warp.RecheckSeconds) * time.Second, Verifier: verify})
  	if err != nil {
@@ -135,15 +145,18 @@ index c29b3d9..6a0bd0f 100644
 +		// Extract upstream Retry-After / quota pause deadline if the pool or
 +		// verifier surfaced one, so health and retryWARP honor it.
 +		var qerr *warp.QuotaSpentError
-+		if errors.As(err, &qerr) && qerr.RetryAfter > 0 {
++		if errors.As(err, &qerr) && qerr.GlobalQuota && qerr.RetryAfter > 0 {
 +			we.retryAfter = qerr.RetryAfter
 +		}
 +		we.pausedTill = quotaPauseDeadline(err)
++		if we.pausedTill.IsZero() && we.retryAfter > 0 {
++			we.pausedTill = time.Now().Add(we.retryAfter)
++		}
 +		return nil, "", false, we
  	}
  	return pool, key, true, nil
  }
-@@ -455,17 +471,35 @@ var warpRetryDelays = []time.Duration{
+@@ -455,17 +474,35 @@ var warpRetryDelays = []time.Duration{
  // egress until someone restarts it by hand, even though the operator asked for
  // WARP. It stops when the controller shuts down, when another runtime already
  // supplies a pool, or when the operator turns WARP off in the meantime.
@@ -180,7 +193,7 @@ index c29b3d9..6a0bd0f 100644
  			timer := time.NewTimer(delay)
  			select {
  			case <-m.root.Done():
-@@ -494,6 +528,14 @@ func (m *RuntimeController) retryWARP(want config.WarpConfig) {
+@@ -494,6 +531,14 @@ func (m *RuntimeController) retryWARP(want config.WarpConfig) {
  			if m.logger != nil {
  				m.logger.Warn("WARP egress still unavailable; will retry", "component", "runtime", "event", "warp_retry_failed", "attempt", attempt+1, "error", err)
  			}
@@ -209,10 +222,10 @@ index fbf4622..371a533 100644
  		t.Fatalf("cooling round trip = %v want %v", got, until)
  	}
 diff --git a/internal/warp/pool.go b/internal/warp/pool.go
-index c54f2c2..a2a4158 100644
+index c54f2c2..b08c36c 100644
 --- a/internal/warp/pool.go
 +++ b/internal/warp/pool.go
-@@ -122,6 +122,55 @@ const emptyPoolWait = 25 * time.Second
+@@ -122,6 +122,73 @@ const emptyPoolWait = 25 * time.Second
  // of spending a live request's first attempt on it.
  var ErrEgressSpent = errors.New("WARP egress free-tier quota is spent")
  
@@ -241,22 +254,40 @@ index c54f2c2..a2a4158 100644
 +type QuotaSpentError struct {
 +	RetryAfter time.Duration
 +	Egress     string
++	// GlobalQuota is true only for genuine free-tier quota exhaustion
++	// (FreeUsageLimitError). Network-abuse/IP bans must cool only the exit,
++	// never pause global device registration.
++	GlobalQuota bool
++	Status      int
++	Body        string
 +}
 +
 +func (e *QuotaSpentError) Error() string {
-+	if e.RetryAfter > 0 {
-+		return fmt.Sprintf("WARP egress free-tier quota is spent (retry after %s)", e.RetryAfter.Round(time.Second))
++	msg := "WARP egress free-tier quota is spent"
++	if e.GlobalQuota && e.RetryAfter > 0 {
++		msg = fmt.Sprintf("%s (retry after %s)", msg, e.RetryAfter.Round(time.Second))
 +	}
-+	return "WARP egress free-tier quota is spent"
++	if e.Status != 0 {
++		msg = fmt.Sprintf("%s (HTTP %d", msg, e.Status)
++		if e.Body != "" {
++			msg += ": " + e.Body
++		}
++		msg += ")"
++	}
++	return msg
 +}
 +
 +func (e *QuotaSpentError) Unwrap() error { return ErrEgressSpent }
 +
-+// retryAfterOf extracts a Retry-After hint from a verifier or upstream error.
++// retryAfterOf extracts a global-quota Retry-After hint from a verifier error.
++// Non-quota blocks (e.g. network abuse) never pause global registration.
 +func retryAfterOf(err error) time.Duration {
 +	var q *QuotaSpentError
 +	if errors.As(err, &q) {
-+		return q.RetryAfter
++		if q.GlobalQuota {
++			return q.RetryAfter
++		}
++		return 0
 +	}
 +	var paused *registrationPausedError
 +	if errors.As(err, &paused) {
@@ -268,7 +299,7 @@ index c54f2c2..a2a4158 100644
  // DialFunc opens one TCP connection through a candidate WARP exit. It mirrors
  // exit.dialContext so a verifier uses exactly the tunnel the pool is judging.
  type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
-@@ -192,6 +241,15 @@ type Pool struct {
+@@ -192,6 +259,15 @@ type Pool struct {
  	// and how often a cooling block is revalidated before being discarded.
  	quotaCooldown   time.Duration
  	recheckInterval time.Duration
@@ -284,7 +315,7 @@ index c54f2c2..a2a4158 100644
  	// relay is the shared SOCKS5 UDP circuit breaker; nil when the outer UDP
  	// goes direct.
  	relay *relayGuard
-@@ -200,15 +258,15 @@ type Pool struct {
+@@ -200,15 +276,15 @@ type Pool struct {
  	// registrations to individual proxy slots.
  	registrars []*registrar
  
@@ -309,7 +340,7 @@ index c54f2c2..a2a4158 100644
  	// extended marks cooling entries whose deadline was extended by an
  	// upstream Retry-After. Revalidation never shortens those; legacy entries
  	// (no marker) are shortened to the configured short cooldown once a fresh
-@@ -220,9 +278,9 @@ type Pool struct {
+@@ -220,9 +296,9 @@ type Pool struct {
  	// from an older build heals on the first startup.
  	lastRecheck map[string]time.Time
  	changed     chan struct{}
@@ -322,7 +353,7 @@ index c54f2c2..a2a4158 100644
  	// refillFailures counts consecutive failed preload registrations;
  	// refillPaused keeps every refill trigger quiet until it expires.
  	refillFailures int
-@@ -271,6 +329,11 @@ type Snapshot struct {
+@@ -271,6 +347,11 @@ type Snapshot struct {
  	// Registrars mirrors warp.registration_proxies: index i is the i-th proxy,
  	// with cumulative registration outcomes.
  	Registrars []RegistrarStat
@@ -334,7 +365,7 @@ index c54f2c2..a2a4158 100644
  }
  
  // RegistrarStat is one registration proxy's cumulative outcome counters.
-@@ -480,25 +543,26 @@ func newPoolWithSettings(ctx context.Context, log logger, size int, statePath st
+@@ -480,25 +561,26 @@ func newPoolWithSettings(ctx context.Context, log logger, size int, statePath st
  	// cancel every later refill and replacement with "context canceled",
  	// leaving the pool stuck on its first egress forever.
  	poolCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -379,7 +410,7 @@ index c54f2c2..a2a4158 100644
  	}
  	if log != nil && len(p.cooling) > 0 {
  		log.Infof("OpenCode WARP inherited %d spent egress block(s) from %s", len(p.cooling), statePath)
-@@ -514,7 +578,19 @@ func newPoolWithSettings(ctx context.Context, log logger, size int, statePath st
+@@ -514,7 +596,19 @@ func newPoolWithSettings(ctx context.Context, log logger, size int, statePath st
  	// fails closed.
  	first, err := p.createExit(ctx)
  	for err != nil {
@@ -399,7 +430,7 @@ index c54f2c2..a2a4158 100644
  		var delay time.Duration
  		switch {
  		case pause > 0:
-@@ -583,7 +659,7 @@ func (p *Pool) recheckLoop() {
+@@ -583,7 +677,7 @@ func (p *Pool) recheckLoop() {
  // by recheckBatchSize.
  func (p *Pool) revalidateCooling() {
  	p.mu.Lock()
@@ -408,7 +439,7 @@ index c54f2c2..a2a4158 100644
  		p.mu.Unlock()
  		return
  	}
-@@ -648,7 +724,8 @@ func (p *Pool) revalidateCooling() {
+@@ -648,7 +742,8 @@ func (p *Pool) revalidateCooling() {
  		if err := p.checkQuotaStrict(p.ctx, candidate); err != nil {
  			p.mu.Lock()
  			if errors.Is(err, ErrEgressSpent) {
@@ -418,7 +449,7 @@ index c54f2c2..a2a4158 100644
  			}
  			if p.lastRecheck == nil {
  				p.lastRecheck = make(map[string]time.Time)
-@@ -656,12 +733,16 @@ func (p *Pool) revalidateCooling() {
+@@ -656,12 +751,16 @@ func (p *Pool) revalidateCooling() {
  			p.lastRecheck[key] = time.Now()
  			p.mu.Unlock()
  			if errors.Is(err, ErrEgressSpent) {
@@ -435,7 +466,7 @@ index c54f2c2..a2a4158 100644
  			continue
  		}
  		p.mu.Lock()
-@@ -886,7 +967,7 @@ func (p *Pool) SetVerifier(verify Verifier) {
+@@ -886,7 +985,7 @@ func (p *Pool) SetVerifier(verify Verifier) {
  				continue
  			}
  			if err := p.checkQuota(p.ctx, candidate); errors.Is(err, ErrEgressSpent) {
@@ -444,7 +475,7 @@ index c54f2c2..a2a4158 100644
  			}
  		}
  	}()
-@@ -908,7 +989,7 @@ func (p *Pool) checkQuota(ctx context.Context, e *exit) error {
+@@ -908,7 +1007,7 @@ func (p *Pool) checkQuota(ctx context.Context, e *exit) error {
  		e.markSuccess(time.Now())
  		return nil
  	case errors.Is(err, ErrEgressSpent):
@@ -453,7 +484,7 @@ index c54f2c2..a2a4158 100644
  	default:
  		if p.logger != nil {
  			p.logger.Debugf("OpenCode WARP precheck for %s was inconclusive: %v", e.egress, err)
-@@ -937,7 +1018,7 @@ func (p *Pool) checkQuotaStrict(ctx context.Context, e *exit) error {
+@@ -937,7 +1036,7 @@ func (p *Pool) checkQuotaStrict(ctx context.Context, e *exit) error {
  		return nil
  	}
  	if errors.Is(err, ErrEgressSpent) {
@@ -462,7 +493,7 @@ index c54f2c2..a2a4158 100644
  	}
  	return err
  }
-@@ -945,7 +1026,7 @@ func (p *Pool) checkQuotaStrict(ctx context.Context, e *exit) error {
+@@ -945,7 +1044,7 @@ func (p *Pool) checkQuotaStrict(ctx context.Context, e *exit) error {
  // quarantine writes a spent public block off for the fixed quota cooldown and
  // closes the rejected candidate. The exit never joins the ring, so no live
  // request pays an attempt on it.
@@ -471,7 +502,7 @@ index c54f2c2..a2a4158 100644
  	key := e.egressKey()
  	p.mu.Lock()
  	if key != "" {
-@@ -953,7 +1034,14 @@ func (p *Pool) quarantine(e *exit, until time.Time) {
+@@ -953,7 +1052,14 @@ func (p *Pool) quarantine(e *exit, until time.Time) {
  			p.cooling[key] = until
  		}
  		delete(p.reserved, key)
@@ -487,7 +518,7 @@ index c54f2c2..a2a4158 100644
  	}
  	p.mu.Unlock()
  	p.saveCooling()
-@@ -1080,11 +1168,11 @@ func (p *Pool) quotaCooldownDuration(retryAfter time.Duration) time.Duration {
+@@ -1080,11 +1186,11 @@ func (p *Pool) quotaCooldownDuration(retryAfter time.Duration) time.Duration {
  // 24h entry (no Retry-After extension marker) is shortened to the configured
  // short cooldown now that a live probe reconfirmed it is still spent; an entry
  // the upstream extended with Retry-After is never shortened.
@@ -501,7 +532,7 @@ index c54f2c2..a2a4158 100644
  	if p.extended[key] {
  		if parked, ok := p.cooling[key]; !ok || until.After(parked) {
  			p.cooling[key] = until
-@@ -1092,6 +1180,60 @@ func (p *Pool) refreshQuotaCooldownLocked(key string, now time.Time) {
+@@ -1092,6 +1198,60 @@ func (p *Pool) refreshQuotaCooldownLocked(key string, now time.Time) {
  		return
  	}
  	p.cooling[key] = until
@@ -562,7 +593,7 @@ index c54f2c2..a2a4158 100644
  }
  
  // rateLimitCooldownFor keeps an ordinary rate limit short. A Retry-After may
-@@ -1139,6 +1281,12 @@ func (p *Pool) Snapshot() Snapshot {
+@@ -1139,6 +1299,12 @@ func (p *Pool) Snapshot() Snapshot {
  	p.mu.Lock()
  	defer p.mu.Unlock()
  	snapshot := Snapshot{Stack: string(p.stack), Size: p.size, Preload: p.preload, Active: len(p.active)}
@@ -575,7 +606,7 @@ index c54f2c2..a2a4158 100644
  	// Cooled subnets are swept lazily; counting the stored map would keep
  	// reporting blocks whose cooldown has already run out.
  	now := time.Now()
-@@ -1248,10 +1396,11 @@ func (p *Pool) penalize(bad *exit, reason string, retryAfter time.Duration, kind
+@@ -1248,10 +1414,11 @@ func (p *Pool) penalize(bad *exit, reason string, retryAfter time.Duration, kind
  // and tokens stay out of it. Manual marks a block an operator banned by hand so
  // the WebUI can tell it apart from an upstream quota penalty.
  type coolingState struct {
@@ -591,7 +622,7 @@ index c54f2c2..a2a4158 100644
  }
  
  // loadPenalties reads the persisted egress cooldowns (fixed 24h blacklist). Cooling
-@@ -1259,20 +1408,21 @@ type coolingState struct {
+@@ -1259,20 +1426,21 @@ type coolingState struct {
  // missing or unreadable file yields empty state: the pool must still start when
  // the file is gone or corrupt. The second result marks the blocks an operator
  // banned by hand.
@@ -617,7 +648,7 @@ index c54f2c2..a2a4158 100644
  	}
  	now := time.Now()
  	for key, until := range state.Cooling {
-@@ -1286,7 +1436,10 @@ func loadPenalties(path string) (map[string]time.Time, map[string]bool, map[stri
+@@ -1286,7 +1454,10 @@ func loadPenalties(path string) (map[string]time.Time, map[string]bool, map[stri
  			}
  		}
  	}
@@ -629,7 +660,7 @@ index c54f2c2..a2a4158 100644
  }
  
  // saveCooling writes the fixed 24h blacklist beside the config so a restart does not register a block the upstream already rejected. Writes are
-@@ -1304,6 +1457,10 @@ func (p *Pool) saveCooling() {
+@@ -1304,6 +1475,10 @@ func (p *Pool) saveCooling() {
  		Extended:      make(map[string]bool),
  		FalsePositive: make(map[string]bool),
  	}
@@ -640,7 +671,7 @@ index c54f2c2..a2a4158 100644
  	for key, until := range p.cooling {
  		if until.After(now) {
  			state.Cooling[key] = until
-@@ -1425,6 +1582,8 @@ func (p *Pool) refill() {
+@@ -1425,6 +1600,8 @@ func (p *Pool) refill() {
  		}
  		if p.logger != nil {
  			switch {
@@ -649,7 +680,7 @@ index c54f2c2..a2a4158 100644
  			case registrationPause(err) > 0:
  				p.logger.Infof("OpenCode WARP registration paused for %s", delay.Round(time.Second))
  			case errors.Is(err, errDuplicateEgress):
-@@ -1455,6 +1614,12 @@ func (p *Pool) refill() {
+@@ -1455,6 +1632,12 @@ func (p *Pool) refill() {
  // Cloudflare (Retry-After) and duplicate-egress backoff both apply to preload
  // refills and to request-triggered replacements.
  func (p *Pool) noteRefillFailureLocked(err error) (time.Duration, int) {
@@ -662,15 +693,20 @@ index c54f2c2..a2a4158 100644
  	delay := refillRetryDelay
  	if pause := registrationPause(err); pause > 0 {
  		delay = pause
-@@ -1503,6 +1668,7 @@ func (p *Pool) retryRefill() {
+@@ -1503,7 +1686,11 @@ func (p *Pool) retryRefill() {
  		p.mu.Unlock()
  		return
  	}
+-	p.refillPaused = time.Time{}
++	wasQuotaResume := p.quotaResumeArmed
 +	p.quotaResumeArmed = false
- 	p.refillPaused = time.Time{}
++	if wasQuotaResume {
++		p.refillPaused = time.Time{}
++	}
  	p.mu.Unlock()
  	p.startRefill()
-@@ -1514,6 +1680,20 @@ func (p *Pool) startRefill() {
+ }
+@@ -1514,6 +1701,20 @@ func (p *Pool) startRefill() {
  		p.mu.Unlock()
  		return
  	}
@@ -691,7 +727,7 @@ index c54f2c2..a2a4158 100644
  	p.wait.Add(1)
  	p.mu.Unlock()
  	go func() {
-@@ -1629,10 +1809,14 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
+@@ -1629,10 +1830,14 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
  		}
  		p.mu.Lock()
  		closed := p.closed
@@ -706,7 +742,7 @@ index c54f2c2..a2a4158 100644
  		candidate, err := p.newExit(ctx)
  		if err != nil {
  			return nil, err
-@@ -1675,25 +1859,29 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
+@@ -1675,25 +1880,29 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
  		if usable {
  			if revalidating {
  				if err := p.checkQuotaStrict(ctx, candidate); err != nil {
@@ -740,7 +776,7 @@ index c54f2c2..a2a4158 100644
  					continue
  				}
  				p.mu.Lock()
-@@ -1710,8 +1898,14 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
+@@ -1710,8 +1919,14 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
  			}
  			if err := p.checkQuota(ctx, candidate); err != nil {
  				// The block answered the free-tier quota limit before any
@@ -757,7 +793,7 @@ index c54f2c2..a2a4158 100644
  				lastErr = fmt.Errorf("%w: %s", err, key)
  				continue
  			}
-@@ -1729,6 +1923,13 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
+@@ -1729,6 +1944,13 @@ func (p *Pool) createExit(ctx context.Context) (*exit, error) {
  	return nil, lastErr
  }
  
@@ -771,7 +807,7 @@ index c54f2c2..a2a4158 100644
  func (p *Pool) releaseReservation(e *exit) {
  	if e == nil {
  		return
-@@ -1794,6 +1995,7 @@ func (p *Pool) Close() {
+@@ -1794,6 +2016,7 @@ func (p *Pool) Close() {
  		return
  	}
  	p.closed = true
@@ -780,10 +816,10 @@ index c54f2c2..a2a4158 100644
  	p.active = nil
  	pending := p.pending
 diff --git a/internal/warp/recheck_test.go b/internal/warp/recheck_test.go
-index 7af24c6..eb1cfa7 100644
+index 7af24c6..97ebedb 100644
 --- a/internal/warp/recheck_test.go
 +++ b/internal/warp/recheck_test.go
-@@ -505,3 +505,65 @@ func TestRevalidateCoolingConcurrentWithCreateExit(t *testing.T) {
+@@ -505,3 +505,79 @@ func TestRevalidateCoolingConcurrentWithCreateExit(t *testing.T) {
  		}
  	}
  }
@@ -795,7 +831,7 @@ index 7af24c6..eb1cfa7 100644
 +	calls := 0
 +	verify := func(context.Context, DialFunc) error {
 +		calls++
-+		return &QuotaSpentError{RetryAfter: 70 * time.Minute}
++		return &QuotaSpentError{RetryAfter: 70 * time.Minute, GlobalQuota: true, Status: 429}
 +	}
 +	createCalls := 0
 +	create := func(context.Context) (*exit, error) {
@@ -847,5 +883,19 @@ index 7af24c6..eb1cfa7 100644
 +	}
 +	if newExitCalls != 0 || verifyCalls != 0 {
 +		t.Fatalf("persisted pause still registered=%d verified=%d, want 0/0", newExitCalls, verifyCalls)
++	}
++}
++
++func TestNetworkAbuseDoesNotPauseGlobalQuota(t *testing.T) {
++	p := testRecheckPool()
++	abuseErr := &QuotaSpentError{RetryAfter: 0, GlobalQuota: false, Status: 403, Body: "network anomaly"}
++	p.noteQuotaPause(retryAfterOf(abuseErr), abuseErr)
++	if p.quotaPauseActive() {
++		t.Fatal("network abuse must not trigger global quota pause")
++	}
++	quotaErr := &QuotaSpentError{RetryAfter: 70 * time.Minute, GlobalQuota: true, Status: 429}
++	p.noteQuotaPause(retryAfterOf(quotaErr), quotaErr)
++	if !p.quotaPauseActive() {
++		t.Fatal("global quota error should trigger global pause")
 +	}
 +}

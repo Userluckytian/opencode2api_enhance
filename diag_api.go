@@ -98,21 +98,25 @@ func runDiag(ctx context.Context, m *manager.Manager) DiagReport {
 	return rep
 }
 
-// probeEngineStatus 检查引擎可用状态。直接复用 FreeTierEngineStatus() 的解析结果，
-// 区分「进程未运行 / 重启窗口反代 502 / 引擎活着但 WARP 池不可用（503）」，不再只甩一个 HTTP 状态码。
+// probeEngineStatus 检查引擎可用状态。直接复用 FreeTierEngineStatus() 的解析结果：
+//   - 内部端口有响应（Running=true）：如实报告 ready / degraded、WARP 状态与冷却截止时间；
+//   - 反代未运行（st.Error 含「脱敏反代」）或进程未监听：直接展示真实原因，不再二次探测公开端口，
+//     避免把「反代没起来」误报成「引擎未启动」，也不再在重启窗口只甩一个 HTTP 502/503。
 func probeEngineStatus(ctx context.Context, st manager.FreeTierEngineStatus) DiagCheck {
 	target := fmt.Sprintf("127.0.0.1:%d", st.Port)
 	chk := DiagCheck{Name: "engine", Target: target}
 	start := time.Now()
 	defer func() { chk.DurationMS = time.Since(start).Milliseconds() }()
+	_ = ctx
 
 	if st.Running {
 		chk.OK = st.Healthy
-		detail := fmt.Sprintf("运行中 · ready=%v · 模型 %d/%d · WARP 活跃 %d/%d",
-			st.Healthy, st.ModelShown, st.ModelTotal, st.WarpActive, st.WarpSize)
+		detail := fmt.Sprintf("进程在线 · ready=%v · 模型 %d/%d · WARP=%s 活跃 %d/%d",
+			st.Healthy, st.ModelShown, st.ModelTotal, orDash(st.WarpStatus), st.WarpActive, st.WarpSize)
 		if st.WarpQuotaPausedUntil != "" {
 			if t, err := time.Parse(time.RFC3339, st.WarpQuotaPausedUntil); err == nil {
-				detail += fmt.Sprintf(" · 上游额度限流冷却至 %s", t.Local().Format("15:04:05"))
+				remMin := int(time.Until(t).Minutes()) + 1
+				detail += fmt.Sprintf(" · 上游额度限流至 %s（约剩 %d 分钟）", t.Local().Format("15:04:05"), remMin)
 			}
 		} else if st.Error != "" {
 			detail += " · 原因: " + st.Error
@@ -120,21 +124,24 @@ func probeEngineStatus(ctx context.Context, st manager.FreeTierEngineStatus) Dia
 		chk.Detail = detail
 		return chk
 	}
-	// st.Running=false：区分端口没人听 vs 反代未通
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, "http://"+target+"/healthz", nil)
-	resp, err := diagHTTPClient.Do(req)
-	if err != nil {
-		chk.Detail = "引擎未启动或正在重启（40080 无响应）"
+
+	if st.Error != "" {
+		chk.Detail = st.Error
 		return chk
 	}
-	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
-	chk.Detail = fmt.Sprintf("引擎未就绪（HTTP %d；反代在线，若刚点重启请等 WARP 首次注册）", resp.StatusCode)
-	if st.Error != "" {
-		chk.Detail += " · " + st.Error
+	if st.State == "starting" || st.State == "stopping" || st.State == "stopped" {
+		chk.Detail = "引擎当前状态: " + st.State + "（尚未监听内部端口）"
+		return chk
 	}
+	chk.Detail = "引擎未监听（进程未运行或未启动）"
 	return chk
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "—"
+	}
+	return s
 }
 
 // probeHealth 检查供应商服务 /health。
