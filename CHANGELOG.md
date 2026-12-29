@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.2.4（2026-12-29）
+
+### 撤销全局额度暂停 + 健康状态解耦（修复 v2.2.3 升级回退）
+
+- **引擎补丁 `10-precheck-retry-after.patch` 重写**：撤销 v2.2.3 把单次 precheck 429 扩大为「全局暂停注册与 5 分钟重验、写盘 `quota_paused_until`」的逻辑。precheck 透传的 `Retry-After` 现在**只延长当前 `/64` 的冷却**并封顶 10 分钟（`maxQuotaRetryAfter`），不影响其他出口与定时重验扫描；旧账本里的 `quota_paused_until` 字段被忽略，重启即可恢复。
+- **健康检查与 WARP 池解耦**：WARP 池初始化失败或活跃 0 时 `/healthz` 仍返回 **200 ok**，原因只在 `warp.status` / `warp.last_error` 呈现。匿名直连/代理链路仍可对话，不再把整个引擎误报成 `503 degraded`、也不再禁用重启能力。
+- **管理器与面板**：移除 `warp_quota_paused_until` / `warp_quota_paused_seconds` 字段及「上游限流中、期间重启无效」提示条；WARP 不可用时明确说明「匿名链路仍可直连/代理对话，出口恢复后自动补池」；诊断页自检如实反映引擎健康与 WARP 原因。
+- **验证**：引擎 `go test -count=1 ./...` 与 `-race` 并发测试通过；管理器 `go build`/`go vet`/`go test` 与前端 `npm run build` 通过；隔离实例注入 v2.2.3 旧账本（含未来 70 分钟 `quota_paused_until`）后约 6 秒注册 WARP 出口、真实 chat 请求 200。
+
 ## v2.2.3（2026-12-28）
 
 ### 上游 Retry-After 遵循 + 诊断页显示修正

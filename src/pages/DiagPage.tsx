@@ -353,12 +353,7 @@ export default function DiagPage({
           <Stat label="WARP" value={engine?.warp_status ?? '—'} />
           <Stat label="出口 活跃/冷却" value={`${engine?.warp_active ?? 0} / ${engine?.warp_cooling ?? 0}`} />
         </div>
-        {engine?.warp_quota_paused_until ? (
-          <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[12px] text-amber-900">
-            上游匿名免费额度限流（429）：引擎已按上游 Retry-After 暂停注册/重验，预计{' '}
-            <b>{new Date(engine.warp_quota_paused_until).toLocaleTimeString()}</b> 自动恢复，无需反复重启。
-          </div>
-        ) : engine?.error && engine.state !== 'ready' ? (
+        {engine?.error && engine.state !== 'ready' ? (
           <div className="mt-3 rounded-lg bg-zinc-50 border border-zinc-200 px-3 py-2 text-[12px] text-zinc-600 break-all">
             最近原因：{engine.error}
           </div>

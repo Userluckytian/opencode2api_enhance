@@ -194,7 +194,6 @@ function Test-FinalPatched {
     if (-not (Test-Marker (Join-Path $SourceDir "internal\config\proxy.go") "func DirectNetwork")) { return $false }
     if (-not (Test-Marker (Join-Path $SourceDir "internal\gateway\pool.go") "primaryCandidate")) { return $false }
     if (-not (Test-Marker (Join-Path $SourceDir "internal\gateway\upstream.go") "acquireAnonymousRequest")) { return $false }
-    if (-not (Test-Marker (Join-Path $SourceDir "internal\gateway\health.go") "warp_init_failed")) { return $false }
     if (-not (Test-Marker $warpPool "QuotaSpentError")) { return $false }
     # 10 是最后一个补丁，完成态应能通过反向校验；未知补丁或只应用到 09 的目录
     # 不会被误判为完成态。
@@ -366,8 +365,7 @@ Assert-Contains (Join-Path $src "internal\gateway\pool.go") "primaryCandidate" "
 Assert-Contains (Join-Path $src "internal\gateway\upstream.go") "acquireAnonymousRequest" "补丁未生效：internal\gateway\upstream.go 里没有 acquireAnonymousRequest"
 Assert-Contains $cfgFile "QuotaCooldownSeconds" "补丁未生效：$cfgFile 里没有 QuotaCooldownSeconds（WARP 冷却配置未落盘）"
 Assert-Contains $warpPoolFile "checkQuotaStrict" "补丁未生效：$warpPoolFile 里没有 checkQuotaStrict（冷却重验未生效）"
-Assert-Contains (Join-Path $src "internal\gateway\health.go") "warp_init_failed" "补丁未生效：internal\gateway\health.go 里没有 warp_init_failed"
-Assert-Contains $warpPoolFile "QuotaSpentError" "补丁未生效：internal\warp\pool.go 里没有 QuotaSpentError（precheck Retry-After 未生效）"
+Assert-Contains $warpPoolFile "QuotaSpentError" "补丁未生效：$warpPoolFile 里没有 QuotaSpentError（precheck Retry-After 未生效）"
 
 # 版本来源：快照无 .git，不调用 git rev-parse；只有 clone 回退才在上面校验 HEAD。
 $sha = $Commit

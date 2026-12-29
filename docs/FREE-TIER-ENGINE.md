@@ -216,11 +216,11 @@ WARP 不可用时每条请求都要先陪跑一次失败的匿名尝试才落到
 补丁 09 起的行为（旧版为固定 24h 且命中即丢弃）：
 
 - 冷却条目命中时先做带节流的 precheck 重验：`2xx` 立即清除冷却并接纳；429 保持/刷新短冷却；不确定错误保持冷却。人工封禁（`manual`）不自动重验。
-- 配额冷却默认 **5m**，由 `warp.quota_cooldown_seconds` 覆盖（0/缺省=300，上限 86400）；`Retry-After` 可延长、封顶 24h。
+- 配额冷却默认 **5m**，由 `warp.quota_cooldown_seconds` 覆盖；`Retry-After` 仅延长**当前 `/64` 的冷却**，且封顶 **10m**（`maxQuotaRetryAfter`），不会暂停全局注册或 5 分钟重验扫描。
 - 后台定时重验扫描：每 `warp.recheck_seconds`（0/缺省=300，即 5 分钟）检查一次；**无冷却条目直接跳过**，有则最多做 `min(冷却数, 8)` 次串行注册+严格 precheck 重验冷却 `/64`（引擎只持久化前缀，不保存设备凭据，无法强制 Cloudflare 返回某个指定 `/64`，只能对抽到的冷却前缀验证）。2xx 立即清除冷却并尝试放回池子，429 保持/刷新短冷却；同时保留注册命中冷却条目时的按需重验。
 - `FreeUsageLimitError` 首次 429 仅标记可疑、不立即把出口烧进冷却；同一出口二次仍 429 才按配额短冷却。
-- 补丁 10 起：precheck 收到带 `Retry-After` 的 429 时透传该时长；若大于本地短冷却，则视为全局匿名额度限流，**暂停注册与定时重验直到该截止时间**（落盘 `quota_paused_until`，重启仍生效），`/healthz` 的 `warp` 中输出 `quota_paused_until` / `quota_paused_seconds`，后台 `retryWARP` 也按该截止时间退避，不再每 5 分钟盲目注册烧出口。
-- WARP 启用但初始化失败（`g.warp == nil`，后台 `retryWARP` 重试中）时 `/healthz` 返回 **503** `status=degraded`、`issues` 含 `warp_init_failed`，并带 `warp: {status:"unavailable", state:"unavailable", active:0, size:<pool_size>, last_error:"..."}`，不再省略 `warp` 字段。
+- 补丁 10 起：precheck 透传 `Retry-After` 到 `QuotaSpentError`，只影响该 `/64` 的冷却时长（上限 10m）；v2.2.3 曾把它扩大为全局暂停（写 `quota_paused_until`、冻结 5 分钟扫描与补池），但因 precheck 的 429 并不等于匿名链路整体被封，v2.2.4 已撤销该全局暂停，旧账本里的 `quota_paused_until` 字段会被忽略。
+- WARP 启用但初始化失败（`g.warp == nil`，后台 `retryWARP` 重试中）时 `/healthz` 仍返回 **200 ok**，并在 `warp` 中带 `status:"unavailable", state:"unavailable", active:0, size:<pool_size>, last_error:"..."`；匿名直连/代理链路仍可对话，WARP 池状态不再让整个引擎报 degraded。
 
 面板「WARP 出口池」卡里的**「重置出口冷却」**按钮会删掉这份账本。语义边界：
 

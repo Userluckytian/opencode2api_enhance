@@ -118,21 +118,22 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
    文件 9  : patches/09-warp-cooldown-revalidation.patch
    改动    : internal/config/config.go（quota_cooldown_seconds / recheck_seconds）
              internal/warp/pool.go、exit.go（冷却 /64 重验、短冷却、首次 FreeUsageLimit 不烧出口）
-             internal/gateway/runtime.go、gateway.go、health.go、warp.go（verifier 启动期注入、warp_init_failed 状态）
+             internal/gateway/runtime.go、gateway.go、health.go、health_warp_test.go（verifier 启动期注入、warp 状态与引擎健康解耦）
              internal/warp/recheck_test.go、internal/gateway/health_warp_test.go（新增测试）
    规模    : 11 文件，见补丁文件
    作用    : 修复冷却账本固定 24h 且命中即跳过不重验的问题：冷却条目可重验（2xx 清除），
-             配额冷却默认 5m 可配置（Retry-After 可延长、封顶 24h）、每 5m 定时扫描重验冷却 /64（无冷却跳过，有冷却串行注册+precheck），首次 FreeUsageLimitError
-             仅标记可疑、二次才短冷却；WARP 初始化失败时 /healthz 返回 degraded + warp_init_failed。
+             配额冷却默认 5m 可配置（Retry-After 可延长、封顶 10m）、每 5m 定时扫描重验冷却 /64（无冷却跳过，有冷却串行注册+precheck），首次 FreeUsageLimitError
+             仅标记可疑、二次才短冷却；WARP 初始化失败时在 /healthz.warp.last_error 暴露原因，但不再让整个引擎报 degraded。
 
    文件 10 : patches/10-precheck-retry-after.patch
-   改动    : internal/warp/pool.go（QuotaSpentError、quotaPausedUntil 全局暂停与持久化）
+   改动    : internal/warp/pool.go（QuotaSpentError、单 /64 Retry-After 封顶 maxQuotaRetryAfter）
              internal/gateway/probe.go（precheck 解析并返回 Retry-After）
-             internal/gateway/runtime.go、gateway.go、health.go（retryWARP 按 Retry-After 退避、healthz 输出 quota_paused_until）
+             internal/gateway/health.go、health_warp_test.go（健康检查与 WARP 池解耦）
              internal/warp/recheck_test.go、penalty_test.go（单测）
-   规模    : 7 文件，见补丁文件
-   作用    : 上游 429 带 Retry-After（如约 70 分钟）时，precheck 不再丢弃该时间；超过本地短冷却则全局暂停
-             注册与定时重验直到上游窗口结束，避免每 5 分钟盲目烧设备与刷新冷却。
+   规模    : 6 文件，见补丁文件
+   作用    : 上游 429 带 Retry-After 时，precheck 将该时长透传给 QuotaSpentError，
+             只延长当前 /64 的冷却（上限 10m），不暂停全局注册与 5 分钟重验扫描；
+             旧版 v2.2.3 写入账本的 quota_paused_until 被忽略，重启即可恢复。
 
    适用    : 十个补丁按名称顺序 01..10 应用后再测试/编译；CI 会把补丁应用到
              engine-src 后从其同一棵树导出源码包（GPL-3.0 要求）。

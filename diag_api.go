@@ -113,12 +113,7 @@ func probeEngineStatus(ctx context.Context, st manager.FreeTierEngineStatus) Dia
 		chk.OK = st.Healthy
 		detail := fmt.Sprintf("进程在线 · ready=%v · 模型 %d/%d · WARP=%s 活跃 %d/%d",
 			st.Healthy, st.ModelShown, st.ModelTotal, orDash(st.WarpStatus), st.WarpActive, st.WarpSize)
-		if st.WarpQuotaPausedUntil != "" {
-			if t, err := time.Parse(time.RFC3339, st.WarpQuotaPausedUntil); err == nil {
-				remMin := int(time.Until(t).Minutes()) + 1
-				detail += fmt.Sprintf(" · 上游额度限流至 %s（约剩 %d 分钟）", t.Local().Format("15:04:05"), remMin)
-			}
-		} else if st.Error != "" {
+		if st.Error != "" {
 			detail += " · 原因: " + st.Error
 		}
 		chk.Detail = detail

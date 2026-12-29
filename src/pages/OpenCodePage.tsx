@@ -504,17 +504,10 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
           </div>
         ) : null}
 
-        {/* WARP 未初始化/不可用：配置了 WARP 但引擎没有可用池时明确提示原因 */}
-        {status?.warp_quota_paused_until ? (
-          <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2.5 text-[12.5px] text-amber-900 leading-relaxed">
-            <b>上游匿名免费额度限流中（429）</b>：引擎已按上游给的 Retry-After 暂停注册与重验，预计{' '}
-            <b>{new Date(status.warp_quota_paused_until).toLocaleTimeString()}</b>（{fmtRel(status.warp_quota_paused_until)}）自动恢复。
-            <div className="mt-1 text-[12px] text-amber-800">期间反复点重启不会提前恢复；恢复后出口会自动补池。</div>
-          </div>
-        ) : null}
-        {warpUnavailable && !status?.warp_quota_paused_until ? (
+        {/* WARP 未初始化/不可用：只说明出口池状态，匿名直连仍可对话 */}
+        {warpUnavailable ? (
           <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[12px] text-amber-900">
-            WARP 未初始化或不可用：{status?.error || '后台重试中'}
+            WARP 出口池暂不可用：{status?.error || '后台重试中'}。匿名链路仍可直连/代理对话，出口恢复后会自动补池。
           </div>
         ) : null}
 
@@ -532,9 +525,9 @@ export default function OpenCodePage({ toast }: { toast: (msg: string, ok?: bool
         ) : null}
 
         {/* 池空才出现的行动指引；退避/补池中不显示（那是自愈，不该催用户动手） */}
-        {noUsableExit && !status?.warp_quota_paused_until ? (
+        {noUsableExit ? (
           <div className="mt-3 rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-[12px] text-red-700">
-            当前没有可用出口（冷却 {warpCooling} 个）：请求会立即返回失败。处理：① 等冷却到期；② 换出口代理/注册源后重启引擎；③ 接上可用的 IPv6/代理网络。
+            当前没有可用 WARP 出口（冷却 {warpCooling} 个）：引擎会继续按 5 分钟节奏重验并补池；若匿名直连也受限，可换出口代理/注册源后重启引擎。
           </div>
         ) : null}
           </div>

@@ -142,7 +142,7 @@ jobs:
           #   7) request-limit：匿名槽位持有到整次模型调用结束（含流）
           #   8) pool-lifecycle：节点池生命周期修复（见对应补丁）
           #   9) warp-cooldown-revalidation：冷却 /64 重验、短冷却、首次 FreeUsageLimit 不烧出口、healthz 初始化失败态
-          #   10) precheck-retry-after：precheck 透传 Retry-After，全局额度限流期间暂停注册/重验，healthz 暴露 quota_paused_until
+          #   10) precheck-retry-after：precheck 透传 Retry-After 仅作用于单 /64 冷却（上限 10m），不暂停全局注册
           # 必须在仓库根用 --directory 打补丁：在 git 工作树内 cd 进 engine-src 再
           # git apply，git 会把补丁路径解释为「仓库根相对」，目标落在当前目录之外时
           # 静默跳过并返回 0（Skipped patch ...），最终编出未打补丁的二进制。
@@ -218,8 +218,8 @@ jobs:
             echo "::error::warp-cooldown patch missing checkQuotaStrict"
             exit 1
           }
-          grep -q "warp_init_failed" engine-src/internal/gateway/health.go || {
-            echo "::error::warp-cooldown patch missing warp_init_failed health issue"
+          grep -q "WARP pool availability is reported in warp.status" engine-src/internal/gateway/health.go || {
+            echo "::error::warp-cooldown patch missing health/warp decoupling"
             exit 1
           }
           grep -q "QuotaSpentError" engine-src/internal/warp/pool.go || {
@@ -257,7 +257,7 @@ jobs:
             echo "::error::engine binary lacks registrar stats; registrar-stats patch did not apply"
             exit 1
           fi
-          for marker in max_anonymous_concurrency DirectNetwork primaryCandidate acquireAnonymousRequest quota_cooldown_seconds warp_init_failed quota_paused_until; do
+          for marker in max_anonymous_concurrency DirectNetwork primaryCandidate acquireAnonymousRequest quota_cooldown_seconds QuotaSpentError; do
             hits="$(grep -a -c "$marker" "bin/${{ matrix.engine_bin }}" || true)"
             echo "$marker hits in binary: ${hits:-0}"
             if [ "${hits:-0}" -lt 1 ]; then
