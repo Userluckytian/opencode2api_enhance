@@ -158,6 +158,7 @@ jobs:
             "08-pool-lifecycle.patch"
             "09-warp-cooldown-revalidation.patch"
             "10-precheck-retry-after.patch"
+            "11-client-tool-prefix-mcp2.patch"
           )
           shopt -s nullglob
           found_patches=("$patch_dir"/*.patch)
@@ -358,6 +359,7 @@ jobs:
             "08-pool-lifecycle.patch"
             "09-warp-cooldown-revalidation.patch"
             "10-precheck-retry-after.patch"
+            "11-client-tool-prefix-mcp2.patch"
           )
           shopt -s nullglob
           found_patches=("$patch_dir"/*.patch)

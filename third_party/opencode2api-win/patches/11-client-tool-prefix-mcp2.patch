@@ -1,0 +1,21 @@
+From: opencode2api_enhance <local>
+Subject: [PATCH] fix(protocol): rotate ClientToolPrefix mcp_ -> mcp__ for 2026-12-30 Zen free-tier tool fingerprint 429
+
+Upstream v1.5.2-mcp2 (2061969365/zen-node-assets, 2026-12-30) rotated
+ClientToolPrefix from "mcp_" to "mcp__" to avoid Zen free tier's
+hash-alias fingerprint refusal (fn_<12hex> refused outright; mcp_<12hex>
+refused with read/edit/skill tool descriptions). Apply on top of the
+10 existing patches in third_party/opencode2api-win/patches/.
+---
+diff --git a/internal/protocol/tools.go b/internal/protocol/tools.go
+--- a/internal/protocol/tools.go
++++ b/internal/protocol/tools.go
+@@ -19,7 +19,7 @@
+ // names, so refusing it would refuse their traffic too.
+ // shortcut: upstream may learn mcp_ as well; rotate this value when 429s return
+ // only on tool-bearing requests.
+-const ClientToolPrefix = "mcp_"
++const ClientToolPrefix = "mcp__"
+ 
+ // clientToolDigestLength is how many hex characters of the client name digest
+ // a wire name carries. Twelve is far past the collision point for the handful

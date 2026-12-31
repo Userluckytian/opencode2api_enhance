@@ -93,7 +93,8 @@ $PatchNames = @(
     "07-request-limit.patch",
     "08-pool-lifecycle.patch",
     "09-warp-cooldown-revalidation.patch",
-    "10-precheck-retry-after.patch"
+    "10-precheck-retry-after.patch",
+    "11-client-tool-prefix-mcp2.patch"
 )
 
 function Invoke-Native {

@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.2.5（2026-12-31）
+
+### 修复 Zen 免费层 2026-12-30 工具指纹门禁导致的带工具请求 429
+
+- **现象**：客户端带完整 tools（ZCode / 官方 opencode CLI）请求返回 `429 FreeUsageLimitError`，但管理器「可用模型」最小探针却显示 200/可用（不带 tools 不触发新指纹门禁）。
+- **根因**：上游 Zen 免费层在 2026-12-30 对工具名做 hash-alias 指纹拒绝（`fn_<12hex>` 直接拒，`mcp_<12hex>` 带特定工具描述拒），对齐上游 `v1.5.2-mcp2` 的 wire-name 修复。
+- **引擎补丁 `11-client-tool-prefix-mcp2.patch`**：`ClientToolPrefix` 由 `mcp_` 改为 `mcp__`（`internal/protocol/tools.go`），仅轮换前缀常量，不改客户端工具映射/还原逻辑。
+- **构建链路同步**：`build-release.yml` 构建与 GPL 源码打包两处 `expected_patches` 列表及 `scripts/fetch-free-tier-engine.ps1` 同步登记补丁 11，避免 CI `unregistered engine patch` 失败；`SOURCE.txt` 登记补丁链为 `01..11`。
+- **验证**：用 CI 原样方式（快照 `1a208ac` + 11 个补丁 `git apply -p1 --directory=engine-src`）全量 `go test -count=1 ./...` 全绿；dev 槽位 `44180`（开启 Clash 接管 WARP 模式）下官方 `opencode` CLI 多模型多轮真实工具对话全部 200 通过。
+
 ## v2.2.4（2026-12-29）
 
 ### 撤销全局额度暂停 + 健康状态解耦（修复 v2.2.3 升级回退）
