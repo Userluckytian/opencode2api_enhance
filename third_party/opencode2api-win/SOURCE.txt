@@ -142,7 +142,20 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
              指纹门禁（fn_<12hex> 直接拒，mcp_<12hex> 带工具描述拒，表现是带 tools 的真实
              客户端 429 FreeUsageLimitError，而最小探针 200）。仅改前缀常量，不改工具映射逻辑。
 
-   适用    : 十一个补丁按名称顺序 01..11 应用后再测试/编译；CI 会把补丁应用到
+   文件 12 : patches/12-stream-idle-timeout.patch
+   改动    : internal/config/config.go（新增 performance.stream_idle_timeout_seconds，默认 120s）、
+             internal/gateway/request_budget.go（新建：可解除 requestBudget + streamIdleBody 空闲看门狗）、
+             internal/gateway/gateway.go / rotation.go（响应提交后解除总预算并包裹 idle 看门狗）、
+             internal/protocol/stream.go / rotation_stream.go（ErrStreamIdleTimeout 与空闲超时错误文案）、
+             internal/gateway/stream_idle_test.go（新建 6 个单测/集成用例）
+   规模    : 7 文件，见补丁文件
+   作用    : 治本修复「思考/输出超过 retry.timeout_seconds=300 秒被硬切断」：总预算只约束拿到上游响应
+             之前（重试/建连/响应头，语义与 504/413 分类不变）；2xx SSE 响应提交后解除总预算，
+             改由 idle 看门狗在「连续 120 秒无任何上游字节」时取消上游（可通过
+             performance.stream_idle_timeout_seconds 调整，0=默认 120s）。_active 流持续有字节
+             即可越过 300 秒；真正卡死的流约 idle 秒内结束并给出明确空闲超时错误。
+
+   适用    : 十二个补丁按名称顺序 01..12 应用后再测试/编译；CI 会把补丁应用到
              engine-src 后从其同一棵树导出源码包（GPL-3.0 要求）。
              补丁文件缺失时，脚本/CI 会在「缺少必需补丁」处失败，
              不会产出少补丁的二进制。
@@ -163,9 +176,9 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
 
 4) 构建/测试命令（CI 与本仓库脚本 scripts/fetch-free-tier-engine.ps1 一致）
    tar -xzf third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz -C engine-src
-   # 补丁按显式顺序 01-registration-proxies.patch ... 11-client-tool-prefix-mcp2.patch；
+   # 补丁按显式顺序 01-registration-proxies.patch ... 12-stream-idle-timeout.patch；
    # 每个补丁 apply --check -> apply -> apply --reverse --check，缺失/未登记即失败。
-   for p in .../01-registration-proxies.patch .../11-client-tool-prefix-mcp2.patch; do
+   for p in .../01-registration-proxies.patch .../12-stream-idle-timeout.patch; do
        git apply -p1 --directory=engine-src --check "$p"
        git apply -p1 --directory=engine-src "$p"
        git apply -p1 --directory=engine-src --reverse --check "$p"
@@ -218,7 +231,7 @@ All rights reserved（明确未授予复制/修改/分发/使用），且配置�
 6) 获取完整对应源码
    - 权威来源是本仓库内固定快照
      third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz（sha256 见第 2 节），
-     加本目录 patches/ 的 01..10 补丁；历史上游 wbi35772/opencode2api-win 已再次
+     加本目录 patches/ 的 01..12 补丁；历史上游 wbi35772/opencode2api-win 已再次
      404，血脉上游为 jasonxu114514/opencode2api（GPL-3.0），不再引用易漂移的分支链接。
    - CI（GitHub Actions: .github/workflows/build-release.yml）在每次发行
      构建时校验快照、按序严格应用补丁并运行引擎测试，再从同一棵 engine-src

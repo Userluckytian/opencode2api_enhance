@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.2.6（2026-12-31）
+
+### 流式 300 秒硬切断治本：响应提交后解除总预算 + 空闲看门狗
+
+- **现象**：模型持续思考/输出超过 `retry.timeout_seconds=300` 时，引擎在 300 秒整点把已建立的 SSE 流以 `context deadline exceeded` 切断，前端显示 `Model request failed.`；本次**不增大 300 秒总预算**，改为治本解耦。
+- **根因**：`context.WithTimeout(retry.timeout_seconds)` 一直绑定到上游响应体读取阶段，到点取消整个上游请求并关闭 SSE 响应体。
+- **引擎补丁 `12-stream-idle-timeout.patch`**：
+  - 新增可解除的 `requestBudget`（包装 `context.WithCancelCause`）：`Err()` 对预算耗尽仍返回 `context.DeadlineExceeded`，保持既有 504/413 分类；`Disarm()` 后 `Deadline()` 归零且不再触发预算取消。
+  - `handleInference` / `forwardSystemOne` / `handleRotation` 在收到 **2xx `text/event-stream`** 响应（流已提交）后调用 `budget.Disarm()`，并用 `streamIdleBody` 包裹响应体：每次 `Read` 读到字节重置空闲计时器，连续 `performance.stream_idle_timeout_seconds`（默认 120s，`0` 用默认，上限 86400s）无任何上游字节时才取消上游并结束流。
+  - 协议层新增 `protocol.ErrStreamIdleTimeout` 哨兵：非转码路径 SSE 错误文案 `upstream stream idle timeout: no data received for too long`，轮换路径中文文案 `上游响应空闲超时（长时间无数据）；本次响应已结束，请重新发起请求。`。
+  - 非流式（`application/json`）响应不解除预算、不包裹看门狗，保持既有总时长保护；响应体关闭改为闭包 `defer func(){ _ = resp.Body.Close() }()`，确保包裹后的 body 被正确关闭并停表。
+- **构建链路**：`build-release.yml` 两处 `expected_patches`、`scripts/fetch-free-tier-engine.ps1`、`third_party/opencode2api-win/SOURCE.txt`、`docs/FREE-TIER-ENGINE.md` 同步登记补丁 12（补丁链 `01..12`）。
+- **验证**：引擎 `go test -count=1 ./...` 全绿（新增 6 个用例：总预算 1s 下持续 1.8s 的活跃流完整收到内容与 `[DONE]`；静默流在 idle 1s 约 1.01s 被切并输出 idle 超时错误）；CI 同款流程解包快照 + 12 补丁 `git apply -p1 --directory=engine-src` 干净应用/反向检查通过并构建成功；隔离 mock 真机慢流/静默流实测符合预期；dev `44180` 真实 `crux-alpha-free`（思考 max）持续 532.2 秒越过 300 秒并正常收尾（未被 300 秒切断）。
+
 ## v2.2.5（2026-12-31）
 
 ### 修复 Zen 免费层 2026-12-30 工具指纹门禁导致的带工具请求 429

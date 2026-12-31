@@ -29,7 +29,7 @@ v2.0.0 起，OpenCode 免费层不再由本仓库自研网关实现，改由**�
 `third_party/opencode2api-win/src/opencode2api-win-1a208ac.tar.gz`
 （SHA256 `e675f4b68667dbc274984d7d70baf873b4cb44f42eb389c2ef933eb343fa362c`，
 对应提交 `1a208acbda4346e9492a6ad5266a46b70b21642f`，标签 `v1.5.1-win.1`），
-再按显式顺序应用 `third_party/opencode2api-win/patches/` 下的 `01`–`10` 补丁。
+再按显式顺序应用 `third_party/opencode2api-win/patches/` 下的 `01`–`12` 补丁。
 上游血缘为 `jasonxu114514/opencode2api`（GPL-3.0）；历史分叉
 `wbi35772/opencode2api-win` 自 2026-11-25 起再次 404，仓库名与产物名
 `opencode2api-win` 保留，避免破坏脚本与打包路径。
@@ -74,7 +74,7 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch-free-tier-engine.ps1
 powershell -ExecutionPolicy Bypass -File scripts\fetch-free-tier-engine.ps1 -OutBin C:\tmp\opencode2api-win.exe
 ```
 
-脚本校验快照 SHA256、严格按 `01`–`10` 顺序检查/应用/反向检查补丁、校验源码
+脚本校验快照 SHA256、严格按 `01`–`12` 顺序检查/应用/反向检查补丁、校验源码
 标记，再以 `CGO_ENABLED=0`、`GOWORK=off`、`GOTOOLCHAIN=local`、`GOFLAGS=""`
 构建并安装到 `bin\opencode2api-win.exe`；构建后用 `go version -m` 核对
 `CGO_ENABLED=0` 与目标 `GOOS/GOARCH`，并打印源码基线（commit + snapshot

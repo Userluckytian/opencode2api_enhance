@@ -95,6 +95,7 @@ $PatchNames = @(
     "09-warp-cooldown-revalidation.patch",
     "10-precheck-retry-after.patch",
     "11-client-tool-prefix-mcp2.patch"
+    "12-stream-idle-timeout.patch"
 )
 
 function Invoke-Native {

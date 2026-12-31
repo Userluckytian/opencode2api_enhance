@@ -1,0 +1,765 @@
+diff --git a/internal/config/config.go b/internal/config/config.go
+index fe46ded..e3cf295 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -360,6 +360,26 @@ type PerformanceConfig struct {
+ 	// deadline, so a burst of sub-agents does not burn every fresh /64 at the
+ 	// same instant.
+ 	MaxAnonymousConcurrency int `json:"max_anonymous_concurrency,omitempty"`
++	// StreamIdleTimeoutSeconds bounds how long an established upstream
++	// response may go without delivering any byte before the gateway cancels
++	// it. Once response headers arrive, the total retry.timeout_seconds budget
++	// is disarmed so an actively streaming long reasoning turn is never cut off
++	// mid-answer; this idle watchdog still cuts a genuinely stalled stream.
++	// Zero uses the built-in default (120 seconds).
++	StreamIdleTimeoutSeconds int `json:"stream_idle_timeout_seconds,omitempty"`
++}
++
++// defaultStreamIdleTimeout is how long an established response may go without
++// receiving a sizeable byte before the stream is treated as stalled.
++const defaultStreamIdleTimeout = 120 * time.Second
++
++// StreamIdleTimeout returns the configured idle window for an established
++// upstream response, or the built-in default when unset.
++func (cfg PerformanceConfig) StreamIdleTimeout() time.Duration {
++	if cfg.StreamIdleTimeoutSeconds > 0 {
++		return time.Duration(cfg.StreamIdleTimeoutSeconds) * time.Second
++	}
++	return defaultStreamIdleTimeout
+ }
+ 
+ // AttemptTimeout returns the bound for a single upstream attempt. When
+@@ -546,6 +566,9 @@ func Normalize(path string, cfg Config) (Config, error) {
+ 	if cfg.Performance.MaxAnonymousConcurrency < 0 || cfg.Performance.MaxAnonymousConcurrency > 256 {
+ 		return Config{}, errors.New("performance.max_anonymous_concurrency must be between 0 and 256 (0 disables the cap)")
+ 	}
++	if cfg.Performance.StreamIdleTimeoutSeconds < 0 || cfg.Performance.StreamIdleTimeoutSeconds > 86400 {
++		return Config{}, errors.New("performance.stream_idle_timeout_seconds must be between 0 and 86400 (0 uses the 120s default)")
++	}
+ 	if cfg.Logging.Level != "debug" && cfg.Logging.Level != "info" && cfg.Logging.Level != "warn" && cfg.Logging.Level != "error" {
+ 		return Config{}, errors.New("logging.level must be debug, info, warn, or error")
+ 	}
+diff --git a/internal/gateway/gateway.go b/internal/gateway/gateway.go
+index 9f803f2..6e222c5 100644
+--- a/internal/gateway/gateway.go
++++ b/internal/gateway/gateway.go
+@@ -408,8 +408,9 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
+ 			return
+ 		}
+ 		defer releaseAnonymous()
+-		requestCtx, cancel := context.WithTimeout(r.Context(), time.Duration(g.cfg.Retry.TimeoutSeconds)*time.Second)
+-		defer cancel()
++		budget := newRequestBudget(r.Context(), time.Duration(g.cfg.Retry.TimeoutSeconds)*time.Second)
++		defer budget.Close()
++		requestCtx := budget
+ 		resp, upstreamRoute, err := g.doUpstream(requestCtx, route, bodies, ids)
+ 		if err != nil {
+ 			// The error branch never forwards the last response body, so close
+@@ -482,7 +483,7 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
+ 			wire.WriteError(w, external, http.StatusBadGateway, "all upstream attempts failed", "upstream_error", ids.Request)
+ 			return
+ 		}
+-		defer resp.Body.Close()
++		defer func() { _ = resp.Body.Close() }()
+ 		if meta != nil {
+ 			meta.Tier = string(upstreamRoute.Tier)
+ 			meta.Protocol = upstreamRoute.Protocol
+@@ -492,6 +493,15 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
+ 			g.copyErrorResponse(w, external, resp, ids.Request)
+ 			return
+ 		}
++		// The upstream accepted the request with an SSE stream: the response
++		// is established, so disarm the total retry budget and let the idle
++		// watchdog guard the body. A long reasoning stream is then never cut
++		// off at retry.timeout_seconds mid-answer, while a genuinely stalled
++		// stream is still aborted after the idle window.
++		if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
++			budget.Disarm()
++			resp.Body = newStreamIdleBody(resp.Body, g.cfg.Performance.StreamIdleTimeout(), budget.CancelCause)
++		}
+ 		shape := requestShapeFrom(r.Context())
+ 		toolRenames := shape.renames
+ 		if stream {
+@@ -681,8 +691,9 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body
+ 		meta.Request = ids.Request
+ 		meta.Session = ids.Session
+ 	}
+-	requestCtx, cancel := context.WithTimeout(r.Context(), time.Duration(g.cfg.Retry.TimeoutSeconds)*time.Second)
+-	defer cancel()
++	budget := newRequestBudget(r.Context(), time.Duration(g.cfg.Retry.TimeoutSeconds)*time.Second)
++	defer budget.Close()
++	requestCtx := budget
+ 	resp, upstreamRoute, err := g.doUpstream(requestCtx, route, bodies, ids)
+ 	if err != nil {
+ 		finalTier := route.Tier
+@@ -718,7 +729,7 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body
+ 		wire.WriteError(w, wire.SystemOne, http.StatusBadGateway, "all upstream attempts failed", "upstream_error", ids.Request)
+ 		return
+ 	}
+-	defer resp.Body.Close()
++	defer func() { _ = resp.Body.Close() }()
+ 	if meta != nil {
+ 		meta.Tier = string(upstreamRoute.Tier)
+ 		meta.Protocol = upstreamRoute.Protocol
+@@ -728,7 +739,9 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body
+ 		g.copyErrorResponse(w, wire.SystemOne, resp, ids.Request)
+ 		return
+ 	}
+-	if contentType := resp.Header.Get("Content-Type"); strings.HasPrefix(contentType, "text/event-stream") {
++	if contentType := resp.Header.Get("Content-Type"); strings.HasPrefix(strings.ToLower(contentType), "text/event-stream") {
++		budget.Disarm()
++		resp.Body = newStreamIdleBody(resp.Body, g.cfg.Performance.StreamIdleTimeout(), budget.CancelCause)
+ 		if meta != nil {
+ 			meta.Stream = true
+ 		}
+diff --git a/internal/gateway/request_budget.go b/internal/gateway/request_budget.go
+new file mode 100644
+index 0000000..633afa8
+--- /dev/null
++++ b/internal/gateway/request_budget.go
+@@ -0,0 +1,214 @@
++package gateway
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	wire "opencode2api/internal/protocol"
++)
++
++// requestBudget bounds how long the gateway may spend acquiring an upstream
++// response: retries, connection setup and response headers. It is created
++// with the configured retry.timeout_seconds budget, and it keeps the exact
++// error semantics of context.WithTimeout while armed (Err reports
++// context.DeadlineExceeded and Deadline reports the remaining budget).
++//
++// Once a 2xx response has been received, the caller calls Disarm: the budget
++// must never cut an established response that is still actively streaming.
++// The body is then guarded by a streamIdleBody watchdog instead, which only
++// aborts a stream that delivers no bytes for the configured idle window.
++type requestBudget struct {
++	ctx    context.Context
++	cancel context.CancelCauseFunc
++
++	mu       sync.Mutex
++	timer    *time.Timer
++	disarmed bool
++	deadline atomic.Int64 // UnixNano; 0 means no armed deadline
++}
++
++// newRequestBudget creates a disarmable request budget around parent. A
++// non-positive timeout leaves the budget without a deadline, matching the
++// existing behavior of contexts that are only canceled by their parent.
++func newRequestBudget(parent context.Context, timeout time.Duration) *requestBudget {
++	ctx, cancel := context.WithCancelCause(parent)
++	b := &requestBudget{ctx: ctx, cancel: cancel}
++	if timeout > 0 {
++		b.deadline.Store(time.Now().Add(timeout).UnixNano())
++		b.timer = time.AfterFunc(timeout, b.expire)
++	}
++	return b
++}
++
++func (b *requestBudget) expire() {
++	b.mu.Lock()
++	if b.disarmed || b.deadline.Load() == 0 {
++		b.mu.Unlock()
++		return
++	}
++	b.deadline.Store(0)
++	b.mu.Unlock()
++	b.cancel(context.DeadlineExceeded)
++}
++
++// Disarm cancels the pending budget deadline and stops reporting one. It is
++// idempotent and safe to call concurrently with expiry.
++func (b *requestBudget) Disarm() {
++	b.mu.Lock()
++	b.disarmed = true
++	b.deadline.Store(0)
++	timer := b.timer
++	b.mu.Unlock()
++	if timer != nil {
++		timer.Stop()
++	}
++}
++
++// CancelCause cancels the budget context with a specific cause. The first
++// cause wins: a client disconnect or an expired budget is never overwritten.
++func (b *requestBudget) CancelCause(err error) {
++	if err == nil {
++		err = context.Canceled
++	}
++	b.cancel(err)
++}
++
++// Close releases the budget: it disarms the deadline and cancels the context
++// so no upstream request outlives the handler.
++func (b *requestBudget) Close() {
++	b.Disarm()
++	b.cancel(context.Canceled)
++}
++
++func (b *requestBudget) Deadline() (time.Time, bool) {
++	ns := b.deadline.Load()
++	if ns == 0 {
++		return time.Time{}, false
++	}
++	return time.Unix(0, ns), true
++}
++
++func (b *requestBudget) Done() <-chan struct{} { return b.ctx.Done() }
++
++// Err reports context.DeadlineExceeded when the budget expired, even though
++// context.WithCancelCause stores context.Canceled internally. Existing callers
++// and error classification rely on errors.Is(err, context.DeadlineExceeded),
++// and a client disconnect must keep reporting context.Canceled.
++func (b *requestBudget) Err() error {
++	err := b.ctx.Err()
++	if err == nil {
++		return nil
++	}
++	if errors.Is(context.Cause(b.ctx), context.DeadlineExceeded) {
++		return context.DeadlineExceeded
++	}
++	return err
++}
++
++func (b *requestBudget) Value(key any) any { return b.ctx.Value(key) }
++
++// streamIdleBody aborts an established upstream response that delivers no
++// bytes for idle. Every successful Read resets the timer; expiry cancels the
++// upstream request through cancel, which unblocks the pending Read with an
++// error wrapping wire.ErrStreamIdleTimeout. The response headers and the first
++// byte already arrived before this wrapper is installed, so the timer starts
++// at idle and is only armed while a read is waiting for more data.
++type streamIdleBody struct {
++	io.ReadCloser
++	idle   time.Duration
++	cancel func(error)
++
++	mu         sync.Mutex
++	timer      *time.Timer
++	stopped    bool
++	timedOut   atomic.Bool
++	lastActive atomic.Int64
++}
++
++// newStreamIdleBody wraps body with an idle watchdog. A nil body, a
++// non-positive idle window or a nil cancel function returns body unchanged.
++func newStreamIdleBody(body io.ReadCloser, idle time.Duration, cancel func(error)) io.ReadCloser {
++	if body == nil || idle <= 0 || cancel == nil {
++		return body
++	}
++	b := &streamIdleBody{ReadCloser: body, idle: idle, cancel: cancel}
++	b.lastActive.Store(time.Now().UnixNano())
++	b.mu.Lock()
++	b.timer = time.AfterFunc(idle, b.onIdle)
++	b.mu.Unlock()
++	return b
++}
++
++func (b *streamIdleBody) onIdle() {
++	b.mu.Lock()
++	if b.stopped {
++		b.mu.Unlock()
++		return
++	}
++	// A Read may have delivered bytes between the timer firing and this
++	// callback taking the lock. Re-arm for the remaining window instead of
++	// cutting off a stream that is still active.
++	elapsed := time.Since(time.Unix(0, b.lastActive.Load()))
++	if elapsed < b.idle {
++		b.timer = time.AfterFunc(b.idle-elapsed, b.onIdle)
++		b.mu.Unlock()
++		return
++	}
++	b.stopped = true
++	b.timedOut.Store(true)
++	b.mu.Unlock()
++	b.cancel(fmt.Errorf("%w: no upstream data for %s", wire.ErrStreamIdleTimeout, b.idle))
++}
++
++func (b *streamIdleBody) Read(p []byte) (int, error) {
++	// Clear a previous timeout mark before a retry read; stop() is idempotent
++	// and a closed body always returns the reader's error below.
++	n, err := b.ReadCloser.Read(p)
++	if n > 0 {
++		b.reset()
++	}
++	if err != nil {
++		b.stop()
++		if b.timedOut.Load() {
++			return n, fmt.Errorf("%w: no upstream data for %s", wire.ErrStreamIdleTimeout, b.idle)
++		}
++	}
++	return n, err
++}
++
++func (b *streamIdleBody) reset() {
++	b.lastActive.Store(time.Now().UnixNano())
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if b.stopped {
++		return
++	}
++	if b.timer != nil {
++		b.timer.Stop()
++	}
++	b.timer = time.AfterFunc(b.idle, b.onIdle)
++}
++
++func (b *streamIdleBody) stop() {
++	b.mu.Lock()
++	if b.stopped {
++		b.mu.Unlock()
++		return
++	}
++	b.stopped = true
++	timer := b.timer
++	b.mu.Unlock()
++	if timer != nil {
++		timer.Stop()
++	}
++}
++
++func (b *streamIdleBody) Close() error {
++	b.stop()
++	return b.ReadCloser.Close()
++}
+diff --git a/internal/gateway/rotation.go b/internal/gateway/rotation.go
+index 3075273..54ae62c 100644
+--- a/internal/gateway/rotation.go
++++ b/internal/gateway/rotation.go
+@@ -93,8 +93,9 @@ type groupAttempt struct {
+ // the budget ran out.
+ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, external wire.Protocol, payload map[string]any, id, alias string) {
+ 	g.syncRotation()
+-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(g.cfg.Retry.TimeoutSeconds)*time.Second)
+-	defer cancel()
++	budget := newRequestBudget(r.Context(), time.Duration(g.cfg.Retry.TimeoutSeconds)*time.Second)
++	defer budget.Close()
++	ctx := budget
+ 	ids := identity.DeriveRequestIDs(r, payload, callerScope(r.Context()))
+ 	meta := telemetry.MetaFromRequest(r)
+ 	if meta != nil {
+@@ -134,7 +135,7 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
+ 				meta.Usage = wire.Usage{}
+ 				meta.UsageReported = false
+ 			}
+-			result := g.rotationAttempt(ctx, w, r, external, payload, alias, route, ids, total)
++			result := g.rotationAttempt(ctx, budget, w, r, external, payload, alias, route, ids, total)
+ 			outcome := result.reason
+ 			if result.err == nil {
+ 				outcome = "success"
+@@ -214,7 +215,7 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
+ // unless the first useful output (for a non-streaming reply, the whole body)
+ // arrives within the rotation's first_output_seconds, and the reply names the
+ // group alias as its model.
+-func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter, original *http.Request, external wire.Protocol, payload map[string]any, alias string, route models.Route, ids identity.RequestIDs, attempt int) groupAttempt {
++func (g *Gateway) rotationAttempt(parent context.Context, budget *requestBudget, w http.ResponseWriter, original *http.Request, external wire.Protocol, payload map[string]any, alias string, route models.Route, ids identity.RequestIDs, attempt int) groupAttempt {
+ 	result := groupAttempt{reason: "upstream_error", pause: 60 * time.Second}
+ 	ctx, cancel := context.WithCancel(parent)
+ 	defer cancel()
+@@ -281,7 +282,7 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
+ 		err = errFirstEventTimeout
+ 	}
+ 	if resp != nil {
+-		defer resp.Body.Close()
++		defer func() { _ = resp.Body.Close() }()
+ 	}
+ 	if err != nil {
+ 		result.err = err
+@@ -324,6 +325,11 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
+ 		if !timer.Stop() || ctx.Err() != nil {
+ 			return context.DeadlineExceeded
+ 		}
++		// The stream is committed: disarm the total retry budget and guard
++		// the established body with the idle watchdog instead.
++		if budget != nil {
++			budget.Disarm()
++		}
+ 		w.Header().Set("X-Resolved-Model", route.ID)
+ 		w.Header().Set("x-request-id", ids.Request)
+ 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+@@ -340,6 +346,9 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
+ 			g.monitor.BeginStream()
+ 			defer g.monitor.EndStream()
+ 		}
++		if budget != nil {
++			resp.Body = newStreamIdleBody(resp.Body, g.cfg.Performance.StreamIdleTimeout(), budget.CancelCause)
++		}
+ 		streamBody := wire.RenameStreamReader(resp.Body, route.Protocol, toolRenames)
+ 		usage, reported, committed, err := wire.RotationStream(original.Context(), w, streamBody, route.Protocol, external, alias, ready)
+ 		if meta != nil {
+diff --git a/internal/gateway/stream_idle_test.go b/internal/gateway/stream_idle_test.go
+new file mode 100644
+index 0000000..092c97e
+--- /dev/null
++++ b/internal/gateway/stream_idle_test.go
+@@ -0,0 +1,315 @@
++package gateway
++
++import (
++	"context"
++	"errors"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"opencode2api/internal/config"
++	"opencode2api/internal/models"
++	wire "opencode2api/internal/protocol"
++	"opencode2api/internal/rotation"
++)
++
++func TestRequestBudgetExpiresWhileArmedAndDisarmsCleanly(t *testing.T) {
++	b := newRequestBudget(context.Background(), 40*time.Millisecond)
++	defer b.Close()
++	if _, ok := b.Deadline(); !ok {
++		t.Fatal("armed budget must report a deadline")
++	}
++	select {
++	case <-b.Done():
++	case <-time.After(time.Second):
++		t.Fatal("budget did not expire")
++	}
++	if !errors.Is(b.Err(), context.DeadlineExceeded) {
++		t.Fatalf("armed budget Err() = %v, want DeadlineExceeded", b.Err())
++	}
++
++	live := newRequestBudget(context.Background(), 60*time.Millisecond)
++	defer live.Close()
++	live.Disarm()
++	if _, ok := live.Deadline(); ok {
++		t.Fatal("disarmed budget must not report a deadline")
++	}
++	select {
++	case <-live.Done():
++		t.Fatalf("disarmed budget was canceled: %v", context.Cause(live.ctx))
++	case <-time.After(150 * time.Millisecond):
++	}
++	if live.Err() != nil {
++		t.Fatalf("disarmed budget Err() = %v, want nil", live.Err())
++	}
++}
++
++func TestRequestBudgetDisarmRacesExpiry(t *testing.T) {
++	for i := 0; i < 50; i++ {
++		b := newRequestBudget(context.Background(), time.Millisecond)
++		b.Disarm()
++		time.Sleep(2 * time.Millisecond)
++		if b.Err() != nil {
++			t.Fatalf("iteration %d: disarmed budget canceled: %v", i, context.Cause(b.ctx))
++		}
++		b.Close()
++	}
++}
++
++// idleTestBody is a controlled upstream body: each Read blocks until the test
++// feeds data, the context is canceled, or the body is closed.
++type idleTestBody struct {
++	ch     chan []byte
++	ctx    context.Context
++	closed chan struct{}
++	once   atomic.Bool
++}
++
++func (b *idleTestBody) Read(p []byte) (int, error) {
++	select {
++	case data, ok := <-b.ch:
++		if !ok {
++			return 0, io.EOF
++		}
++		return copy(p, data), nil
++	case <-b.ctx.Done():
++		return 0, b.ctx.Err()
++	case <-b.closed:
++		return 0, io.ErrClosedPipe
++	}
++}
++
++func (b *idleTestBody) Close() error {
++	if b.once.CompareAndSwap(false, true) {
++		close(b.closed)
++	}
++	return nil
++}
++
++func TestStreamIdleBodyAllowsContinuousActivity(t *testing.T) {
++	budget := newRequestBudget(context.Background(), 30*time.Second)
++	defer budget.Close()
++	body := &idleTestBody{ch: make(chan []byte, 16), ctx: budget.ctx, closed: make(chan struct{})}
++	wrapped := newStreamIdleBody(body, 80*time.Millisecond, budget.CancelCause)
++	defer wrapped.Close()
++
++	go func() {
++		for i := 0; i < 8; i++ {
++			time.Sleep(25 * time.Millisecond)
++			body.ch <- []byte("data: {}\n\n")
++		}
++		close(body.ch)
++	}()
++	buf := make([]byte, 64)
++	reads := 0
++	for {
++		n, err := wrapped.Read(buf)
++		if n > 0 {
++			reads++
++		}
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			t.Fatalf("active stream failed: %v", err)
++		}
++	}
++	if reads == 0 {
++		t.Fatal("no data read")
++	}
++	if budget.Err() != nil {
++		t.Fatalf("active stream canceled: %v", context.Cause(budget.ctx))
++	}
++}
++
++func TestStreamIdleBodyCancelsStalledStream(t *testing.T) {
++	budget := newRequestBudget(context.Background(), 30*time.Second)
++	defer budget.Close()
++	body := &idleTestBody{ch: make(chan []byte, 1), ctx: budget.ctx, closed: make(chan struct{})}
++	wrapped := newStreamIdleBody(body, 60*time.Millisecond, budget.CancelCause)
++	defer wrapped.Close()
++
++	body.ch <- []byte("data: {}\n\n")
++	buf := make([]byte, 64)
++	if _, err := wrapped.Read(buf); err != nil {
++		t.Fatalf("first read: %v", err)
++	}
++	started := time.Now()
++	_, err := wrapped.Read(buf)
++	if err == nil {
++		t.Fatal("stalled read returned nil error")
++	}
++	if !errors.Is(err, wire.ErrStreamIdleTimeout) {
++		t.Fatalf("stalled read err = %v, want ErrStreamIdleTimeout", err)
++	}
++	if elapsed := time.Since(started); elapsed > time.Second {
++		t.Fatalf("idle cut took %s", elapsed)
++	}
++	if !errors.Is(context.Cause(budget.ctx), wire.ErrStreamIdleTimeout) {
++		t.Fatalf("budget cause = %v, want ErrStreamIdleTimeout", context.Cause(budget.ctx))
++	}
++}
++
++// newStreamTestGateway builds a minimal gateway whose anonymous proxy lane
++// points at an httptest upstream. The catalog advertises one free model on
++// Zen so the route goes through doAnonymousProxyUpstream (WARP is nil).
++func newStreamTestGateway(t *testing.T, upstreamURL string, retryTimeout, idleTimeout int) *Gateway {
++	t.Helper()
++	catalog := models.Catalog(config.TierZen, nil)
++	catalog.ReplaceWithCapabilities([]string{"test-free"}, nil,
++		map[config.Tier]map[string]wire.Protocol{config.TierZen: {"test-free": wire.Chat}},
++		map[config.Tier]map[string]bool{config.TierZen: {}}, nil)
++	perf := config.PerformanceConfig{
++		MaxIdleConns:             8,
++		MaxIdleConnsPerHost:      8,
++		IdleConnTimeoutSeconds:   30,
++		ConnectTimeoutSeconds:    2,
++		FailureCooldownSeconds:   15,
++		MaxAnonymousExits:        1,
++		StreamIdleTimeoutSeconds: idleTimeout,
++	}
++	transports, err := transportPool([]string{"direct"}, perf, 0)
++	if err != nil {
++		t.Fatalf("transportPool: %v", err)
++	}
++	rotationManager, err := rotation.New("", config.RotationConfig{})
++	if err != nil {
++		t.Fatalf("rotation.New: %v", err)
++	}
++	cfg := config.Config{
++		ServerKeys:  []string{"test-server-key"},
++		Anonymous:   true,
++		Upstream:    config.UpstreamConfig{Zen: "https://opencode.ai/zen", Go: "https://opencode.ai/zen/go", Anonymous: upstreamURL},
++		Retry:       config.RetryConfig{MaxAttempts: 1, TimeoutSeconds: retryTimeout},
++		Performance: perf,
++		Models:      config.ModelsConfig{RefreshSeconds: 300, Protocols: map[string]string{}},
++		Logging:     config.LoggingConfig{Level: "error", RingSize: 100},
++		Prefer:      config.TierGo,
++	}
++	g := &Gateway{
++		cfg:        cfg,
++		logger:     slog.Default(),
++		rotation:   rotationManager,
++		transports: transports,
++		zenNodes:   &upstreamNodes{},
++		goNodes:    &upstreamNodes{},
++		anonymous:  anonymousPool(true, transports, 0, anonymousBackoff{}),
++		catalog:    catalog,
++		sessions:   newSessionGuard(),
++	}
++	return g
++}
++
++func sseChatChunk(content string, finish string) string {
++	finishJSON := "null"
++	if finish != "" {
++		finishJSON = `"` + finish + `"`
++	}
++	return `data: {"id":"chatcmpl-test","object":"chat.completion.chunk","model":"test-free","choices":[{"index":0,"delta":{"content":"` + content + `"},"finish_reason":` + finishJSON + `}]}` + "\n\n"
++}
++
++func streamChatRequest(t *testing.T, gatewayURL string, ctx context.Context) (*http.Response, error) {
++	t.Helper()
++	body := `{"model":"test-free","stream":true,"messages":[{"role":"user","content":"hi"}]}`
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL+"/v1/chat/completions", strings.NewReader(body))
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer test-server-key")
++	return http.DefaultClient.Do(req)
++}
++
++// TestActiveStreamOutlivesRetryBudget is the root-cause regression: an
++// actively streaming upstream must keep flowing well past retry.timeout_seconds
++// instead of being cut with context deadline exceeded.
++func TestActiveStreamOutlivesRetryBudget(t *testing.T) {
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		flusher := w.(http.Flusher)
++		for i := 0; i < 6; i++ {
++			_, _ = io.WriteString(w, sseChatChunk("tick", ""))
++			flusher.Flush()
++			select {
++			case <-r.Context().Done():
++				return
++			case <-time.After(300 * time.Millisecond):
++			}
++		}
++		_, _ = io.WriteString(w, sseChatChunk("", "stop"))
++		_, _ = io.WriteString(w, "data: [DONE]\n\n")
++		flusher.Flush()
++	}))
++	defer upstream.Close()
++
++	// Total request budget 1s, upstream streams for ~1.8s. Before the fix the
++	// stream failed around 1s with context deadline exceeded.
++	g := newStreamTestGateway(t, upstream.URL, 1, 5)
++	server := httptest.NewServer(g.Handler())
++	defer server.Close()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	resp, err := streamChatRequest(t, server.URL, ctx)
++	if err != nil {
++		t.Fatalf("request failed: %v", err)
++	}
++	defer resp.Body.Close()
++	body, err := io.ReadAll(resp.Body)
++	if err != nil {
++		t.Fatalf("read stream: %v", err)
++	}
++	text := string(body)
++	if !strings.Contains(text, "tick") {
++		t.Fatalf("stream missing content: %s", text)
++	}
++	if strings.Contains(text, "error") {
++		t.Fatalf("stream contained an error event: %s", text)
++	}
++	if !strings.Contains(text, "[DONE]") {
++		t.Fatalf("stream did not finish normally: %s", text)
++	}
++}
++
++// TestStalledStreamIsCutByIdleWatchdog proves the idle watchdog still aborts a
++// stream that stops delivering bytes, even while the total budget would have
++// allowed much longer.
++func TestStalledStreamIsCutByIdleWatchdog(t *testing.T) {
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		flusher := w.(http.Flusher)
++		_, _ = io.WriteString(w, sseChatChunk("first", ""))
++		flusher.Flush()
++		<-r.Context().Done()
++	}))
++	defer upstream.Close()
++
++	g := newStreamTestGateway(t, upstream.URL, 30, 1)
++	server := httptest.NewServer(g.Handler())
++	defer server.Close()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
++	defer cancel()
++	started := time.Now()
++	resp, err := streamChatRequest(t, server.URL, ctx)
++	if err != nil {
++		t.Fatalf("request failed: %v", err)
++	}
++	defer resp.Body.Close()
++	body, err := io.ReadAll(resp.Body)
++	if err != nil {
++		t.Fatalf("read stream: %v", err)
++	}
++	elapsed := time.Since(started)
++	if elapsed > 4*time.Second {
++		t.Fatalf("stalled stream took %s to cut", elapsed)
++	}
++	if !strings.Contains(string(body), "idle") {
++		t.Fatalf("expected idle timeout error event, got: %s", body)
++	}
++}
+diff --git a/internal/protocol/rotation_stream.go b/internal/protocol/rotation_stream.go
+index bdea42d..0f1fa06 100644
+--- a/internal/protocol/rotation_stream.go
++++ b/internal/protocol/rotation_stream.go
+@@ -123,7 +123,11 @@ func RotationStream(ctx context.Context, w http.ResponseWriter, reader io.Reader
+ 	}
+ 	var writeErr *ClientWriteError
+ 	if committed && ctx.Err() == nil && !errors.As(readErr, &writeErr) {
+-		_ = emit(bridgeStreamEvent{Kind: "error", Error: "当前上游模型的输出中断；本次响应已结束，请重新发起请求。", ErrorType: "upstream_error"})
++		message := "当前上游模型的输出中断；本次响应已结束，请重新发起请求。"
++		if errors.Is(readErr, ErrStreamIdleTimeout) {
++			message = "上游响应空闲超时（长时间无数据）；本次响应已结束，请重新发起请求。"
++		}
++		_ = emit(bridgeStreamEvent{Kind: "error", Error: message, ErrorType: "upstream_error"})
+ 	}
+ 	return usage, reported, committed, readErr
+ }
+diff --git a/internal/protocol/stream.go b/internal/protocol/stream.go
+index 48d25e7..769faa2 100644
+--- a/internal/protocol/stream.go
++++ b/internal/protocol/stream.go
+@@ -26,6 +26,12 @@ var errStreamNormalTermination = errors.New("upstream stream terminated normally
+ // errSSEUnexpectedEOF reports a stream that ended without a terminal event.
+ var errSSEUnexpectedEOF = errors.New("unexpected end of SSE stream")
+ 
++// ErrStreamIdleTimeout marks a stream the gateway aborted because the upstream
++// delivered no bytes within the configured idle window. It is wrapped by the
++// gateway's stream idle watchdog so downstream error events can name the real
++// cause instead of a generic upstream failure.
++var ErrStreamIdleTimeout = errors.New("upstream stream idle timeout")
++
+ const maxSSEFrameBytes = 16 << 20
+ 
+ var errSSEFrameTooLarge = errors.New("upstream SSE event exceeds 16 MiB")
+@@ -152,7 +158,9 @@ func TranscodeStream(ctx context.Context, w http.ResponseWriter, reader io.Reade
+ // once that event is written, and the write error otherwise.
+ func emitUnexpectedStreamError(emitter *bridgeStreamEncoder, cause error) error {
+ 	message := "upstream SSE stream ended before a terminal event"
+-	if cause != nil && !errors.Is(cause, errSSEUnexpectedEOF) {
++	if errors.Is(cause, ErrStreamIdleTimeout) {
++		message = "upstream stream idle timeout: no data received for too long"
++	} else if cause != nil && !errors.Is(cause, errSSEUnexpectedEOF) {
+ 		message = "upstream SSE stream failed"
+ 	}
+ 	err := emitter.Emit(bridgeStreamEvent{Kind: "error", Error: message, ErrorType: "upstream_error"})
